@@ -131,6 +131,7 @@ window.__ModuleLoader__.load({
       'jobs.desc': '查看当前对话的后台任务、倒计时、下载进度和输出日志。',
       'jobs.empty': '当前对话没有后台任务',
       'jobs.refresh': '刷新',
+      'jobs.rename': '重新起名',
       'jobs.logs': '日志',
       'jobs.hideLogs': '收起日志',
       'jobs.quote': '侧边提问',
@@ -229,6 +230,7 @@ window.__ModuleLoader__.load({
       'jobs.desc': 'Inspect this conversation\'s background jobs, timers, download progress and output logs.',
       'jobs.empty': 'No background jobs in this conversation',
       'jobs.refresh': 'Refresh',
+      'jobs.rename': 'Rename all',
       'jobs.logs': 'Logs',
       'jobs.hideLogs': 'Hide logs',
       'jobs.quote': 'Side ask',
@@ -2093,6 +2095,9 @@ window.__ModuleLoader__.load({
       .dsa-jobs .dsa-empty-title { font-size: 14px; font-weight: 600; }
       .dsa-jobs .dsa-icon-btn { display: grid; place-items: center; width: 26px; height: 26px; border: none; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; }
       .dsa-jobs .dsa-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-jobs-rename { flex: none; border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 11px; cursor: pointer; padding: 3px 6px; border-radius: 6px; }
+      .dsa-jobs-rename:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-jobs-rename:disabled { opacity: .4; cursor: default; }
       .dsa-job-card { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); }
       .dsa-job-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
       .dsa-job-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
@@ -2321,6 +2326,21 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const renameAll = () => {
+        if (jobs.length === 0) return
+        for (const job of jobs) jobTitles.delete(job.id)
+        saveJobTitles()
+        attemptedRef.current.clear()
+        queuedRef.current.clear()
+        titleQueueRef.current = []
+        for (const job of jobs) {
+          queuedRef.current.add(job.id)
+          titleQueueRef.current.push(job)
+        }
+        bumpTitles()
+        void pumpTitles()
+      }
+
       const sorted = jobs.slice().sort((a, b) => {
         const liveA = a.status === 'running' || a.status === 'stopping' ? 0 : 1
         const liveB = b.status === 'running' || b.status === 'stopping' ? 0 : 1
@@ -2528,6 +2548,17 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsa-head-title' }, t('jobs.title')),
           h('span', { className: 'dsa-count' }, jobs.length),
           h('span', { className: 'dsa-head-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsa-jobs-rename',
+              title: t('jobs.rename'),
+              disabled: jobs.length === 0,
+              onClick: renameAll
+            },
+            t('jobs.rename')
+          ),
           h(
             'button',
             {

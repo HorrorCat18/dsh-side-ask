@@ -24,6 +24,9 @@ const ROUTE_PATH = '/dsh-side-ask/rpc/ask'
 const SESSION_PATH = '/dsh-side-ask/rpc/session'
 const MODELS_PATH = '/dsh-side-ask/rpc/models'
 const MODEL_INFO_PATH = '/dsh-side-ask/rpc/model'
+const JOBS_PATH = '/dsh-side-ask/rpc/jobs'
+const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
+const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
 
 /** 请求体上限。 */
 const MAX_BODY_BYTES = 256 * 1024
@@ -610,6 +613,164 @@ async function handleModelInfo(ctx, req, res) {
   }
 }
 
+// ── 后台任务 ──────────────────────────────────────────────────────────────
+
+/** 当前 Session 的后台任务列表。 */
+function handleJobs(ctx, req, res) {
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { ok: false, error: '只接受 GET' })
+    return
+  }
+  let url
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    url = null
+  }
+  const sessionId = url?.searchParams.get('sessionId') ?? ''
+  if (!sessionId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId' })
+    return
+  }
+  const jobs = ctx.get('jobs')
+  if (!jobs) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 jobs 服务' })
+    return
+  }
+  try {
+    const list = jobs.list(sessionId).filter((job) => job.owner === undefined || job.owner === sessionId)
+    sendJson(res, 200, { ok: true, jobs: list })
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+  }
+}
+
+/** 一个任务的输出尾部；不传 from 时从最近 24KB 开始。 */
+function handleJobOutput(ctx, req, res) {
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { ok: false, error: '只接受 GET' })
+    return
+  }
+  let url
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    url = null
+  }
+  const sessionId = url?.searchParams.get('sessionId') ?? ''
+  const jobId = url?.searchParams.get('jobId') ?? ''
+  if (!sessionId || !jobId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId / jobId' })
+    return
+  }
+  const jobs = ctx.get('jobs')
+  if (!jobs) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 jobs 服务' })
+    return
+  }
+  try {
+    const job = jobs.get(jobId, sessionId)
+    const rawFrom = url?.searchParams.get('from')
+    const from = rawFrom === null || rawFrom === undefined
+      ? Math.max(0, job.output.total - 24_000)
+      : Math.max(0, Math.floor(Number(rawFrom) || 0))
+    const read = jobs.readAt(jobId, from, sessionId)
+    sendJson(res, 200, {
+      ok: true,
+      job,
+      chunks: read.chunks,
+      next: read.next,
+      lossy: read.lossy
+    })
+  } catch (error) {
+    sendJson(res, 404, { ok: false, error: String(error?.message ?? error) })
+  }
+}
+
+/** 停止一个任务；可选把原因注入主对话（inject）或作为一条用户消息发给主 Agent（message）。 */
+async function handleJobStop(ctx, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, {
+      ok: false,
+      error: String(error?.message ?? error)
+    })
+    return
+  }
+  const sessionId = String(body?.sessionId ?? '')
+  const jobId = String(body?.jobId ?? '')
+  const reason = String(body?.reason ?? '').trim()
+  const notify = body?.notify === 'message' || body?.notify === 'inject' ? body.notify : 'none'
+  if (!sessionId || !jobId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId / jobId' })
+    return
+  }
+  const jobs = ctx.get('jobs')
+  if (!jobs) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 jobs 服务' })
+    return
+  }
+
+  let job
+  try {
+    job = jobs.get(jobId, sessionId)
+  } catch (error) {
+    sendJson(res, 404, { ok: false, error: String(error?.message ?? error) })
+    return
+  }
+
+  let result
+  try {
+    result = jobs.kill(jobId, sessionId, reason || undefined)
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+    return
+  }
+
+  let notified = false
+  if (notify !== 'none') {
+    const agent = ctx.get('agents')?.get(sessionId)
+    if (agent) {
+      const label = String(job.label ?? '').split('\n')[0].slice(0, 160)
+      const text = [
+        `后台任务「${label}」已被用户停止。`,
+        reason ? `停止原因：${reason}` : '停止原因：未填写。'
+      ].join('\n')
+      const message = {
+        role: 'user',
+        id: randomUUID(),
+        content: [{ type: 'text', text }],
+        source: { kind: 'user' }
+      }
+      try {
+        if (notify === 'message') {
+          // 用户选择“发消息并让主 Agent 回复”：先停掉当前思考，再把消息排进去。
+          try {
+            agent.cancel({ kind: 'user' })
+          } catch {
+            /* 已经空闲时 cancel 可能无操作 */
+          }
+          agent.followup(message)
+        } else {
+          // 只注入上下文：不唤醒主 Agent，下一次请求才会看到。
+          agent.inject(message)
+        }
+        notified = true
+      } catch {
+        notified = false
+      }
+    }
+  }
+
+  sendJson(res, 200, { ok: true, result, notified, notify })
+}
+
 // ── 请求处理 ──────────────────────────────────────────────────────────────
 
 /**
@@ -871,11 +1032,29 @@ export function apply(ctx) {
           path: MODEL_INFO_PATH,
           handler: (req, res) => handleModelInfo(scoped, req, res)
         })
+        const disposeJobs = scoped.webServer.register({
+          kind: 'exact',
+          path: JOBS_PATH,
+          handler: (req, res) => handleJobs(scoped, req, res)
+        })
+        const disposeJobOutput = scoped.webServer.register({
+          kind: 'exact',
+          path: JOB_OUTPUT_PATH,
+          handler: (req, res) => handleJobOutput(scoped, req, res)
+        })
+        const disposeJobStop = scoped.webServer.register({
+          kind: 'exact',
+          path: JOB_STOP_PATH,
+          handler: (req, res) => handleJobStop(scoped, req, res)
+        })
         return () => {
           disposeInfo()
           disposeAsk()
           disposeModels()
           disposeModelInfo()
+          disposeJobs()
+          disposeJobOutput()
+          disposeJobStop()
         }
       },
       'dsh-side-ask: 侧问接口'

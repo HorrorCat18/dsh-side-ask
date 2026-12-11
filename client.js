@@ -25,11 +25,17 @@ window.__ModuleLoader__.load({
     const ROUTE_SESSION = '/dsh-side-ask/rpc/session'
     const ROUTE_MODELS = '/dsh-side-ask/rpc/models'
     const ROUTE_MODEL_INFO = '/dsh-side-ask/rpc/model'
+    const ROUTE_JOBS = '/dsh-side-ask/rpc/jobs'
+    const ROUTE_JOB_OUTPUT = '/dsh-side-ask/rpc/job-output'
+    const ROUTE_JOB_STOP = '/dsh-side-ask/rpc/job-stop'
     /** 语言命名空间。 */
     const NS = 'sideAsk'
     /** 右侧边栏的页签类型（kind 与实现 id）。 */
     const KIND = 'sideask'
     const TAB_ID = 'dsh-side-ask'
+    const JOBS_TAB_ID = 'dsh-side-ask-jobs'
+    const JOBS_KIND = 'sideask-jobs'
+    const JOBS_POLL_MS = 1500
     /** 本地存储。 */
     const STORAGE_V2 = 'dsh.side-ask.threads.v2.'
     const STORAGE_V1 = 'dsh.side-ask.thread.v1.'
@@ -83,6 +89,43 @@ window.__ModuleLoader__.load({
       'select.quote': '引用文本',
       'select.ask': '侧边提问',
       'quote.remove': '移除引用',
+      'jobs.title': '后台任务',
+      'jobs.desc': '查看当前对话的后台任务、倒计时、下载进度和输出日志。',
+      'jobs.empty': '当前对话没有后台任务',
+      'jobs.refresh': '刷新',
+      'jobs.logs': '日志',
+      'jobs.hideLogs': '收起日志',
+      'jobs.quote': '侧边提问',
+      'jobs.stop': '停止',
+      'jobs.stuck': '疑似卡死',
+      'jobs.stuck.body': '倒计时已结束，但任务没有新的输出或状态变化。',
+      'jobs.timer': '倒计时',
+      'jobs.remaining': '剩余 {time}',
+      'jobs.overdue': '已超时 {time}',
+      'jobs.download': '下载进度',
+      'jobs.download.unknown': '进度未知',
+      'jobs.eta': '剩余 {eta}',
+      'jobs.started': '开始于 {time}',
+      'jobs.elapsed': '已运行 {time}',
+      'jobs.status.running': '运行中',
+      'jobs.status.stopping': '停止中',
+      'jobs.status.completed': '已完成',
+      'jobs.status.killed': '已停止',
+      'jobs.status.failed': '失败',
+      'jobs.stop.title': '停止后台任务',
+      'jobs.stop.reason': '停止原因（可空）',
+      'jobs.stop.reasonPlaceholder': '例如：下载卡住了，先停掉',
+      'jobs.stop.notify': '停止后怎么通知主对话',
+      'jobs.stop.inject': '只注入上下文（不触发回答）',
+      'jobs.stop.message': '发消息并让主 Agent 回复（会先停掉当前思考）',
+      'jobs.stop.confirm': '停止任务',
+      'jobs.stop.cancel': '取消',
+      'jobs.stop.failed': '停止失败',
+      'jobs.noOutput': '（暂无输出）',
+      'jobs.quote.title': '后台任务',
+      'jobs.quote.status': '状态：{status}',
+      'jobs.quote.command': '命令：{command}',
+      'jobs.quote.output': '最近输出：',
       'error.label': '侧边提问失败',
       'time.justNow': '刚刚',
       'time.minutesAgo': '{n} 分钟前',
@@ -134,6 +177,43 @@ window.__ModuleLoader__.load({
       'select.quote': 'Quote',
       'select.ask': 'Side ask',
       'quote.remove': 'Remove quote',
+      'jobs.title': 'Background jobs',
+      'jobs.desc': 'Inspect this conversation\'s background jobs, timers, download progress and output logs.',
+      'jobs.empty': 'No background jobs in this conversation',
+      'jobs.refresh': 'Refresh',
+      'jobs.logs': 'Logs',
+      'jobs.hideLogs': 'Hide logs',
+      'jobs.quote': 'Side ask',
+      'jobs.stop': 'Stop',
+      'jobs.stuck': 'Possibly stuck',
+      'jobs.stuck.body': 'The countdown has ended but the job produced no new output or status change.',
+      'jobs.timer': 'Countdown',
+      'jobs.remaining': '{time} left',
+      'jobs.overdue': '{time} overdue',
+      'jobs.download': 'Download',
+      'jobs.download.unknown': 'Progress unknown',
+      'jobs.eta': '{eta} left',
+      'jobs.started': 'Started {time}',
+      'jobs.elapsed': 'Running {time}',
+      'jobs.status.running': 'Running',
+      'jobs.status.stopping': 'Stopping',
+      'jobs.status.completed': 'Completed',
+      'jobs.status.killed': 'Stopped',
+      'jobs.status.failed': 'Failed',
+      'jobs.stop.title': 'Stop background job',
+      'jobs.stop.reason': 'Reason (optional)',
+      'jobs.stop.reasonPlaceholder': 'e.g. the download is stuck, stop it',
+      'jobs.stop.notify': 'How to notify the main conversation',
+      'jobs.stop.inject': 'Inject context only (no reply)',
+      'jobs.stop.message': 'Send a message and let the main agent reply (stops current thinking first)',
+      'jobs.stop.confirm': 'Stop job',
+      'jobs.stop.cancel': 'Cancel',
+      'jobs.stop.failed': 'Failed to stop',
+      'jobs.noOutput': '(no output yet)',
+      'jobs.quote.title': 'Background job',
+      'jobs.quote.status': 'Status: {status}',
+      'jobs.quote.command': 'Command: {command}',
+      'jobs.quote.output': 'Recent output:',
       'error.label': 'Side ask failed',
       'time.justNow': 'just now',
       'time.minutesAgo': '{n} min ago',
@@ -1585,6 +1665,520 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // ── 后台任务页签 ────────────────────────────────────────────────────────
+
+    function JobsGlyph({ size = 16 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('rect', { x: 2.4, y: 2.4, width: 11.2, height: 11.2, rx: 2, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M5 6h6M5 8.4h6M5 10.8h4', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round' })
+      )
+    }
+
+    function firstLine(text, max = 120) {
+      const value = String(text ?? '')
+      const line = value.split('\n').find((part) => part.trim()) ?? value
+      return line.length > max ? `${line.slice(0, max)}…` : line
+    }
+
+    function formatDuration(ms) {
+      const total = Math.max(0, Math.round(Number(ms) / 1000))
+      const hours = Math.floor(total / 3600)
+      const minutes = Math.floor((total % 3600) / 60)
+      const seconds = total % 60
+      if (hours > 0) return `${hours}h ${minutes}m`
+      if (minutes > 0) return `${minutes}m ${seconds}s`
+      return `${seconds}s`
+    }
+
+    function formatCountdown(ms) {
+      const total = Math.max(0, Math.ceil(Number(ms) / 1000))
+      const hours = Math.floor(total / 3600)
+      const minutes = Math.floor((total % 3600) / 60)
+      const seconds = total % 60
+      return hours > 0
+        ? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+        : `${minutes}:${String(seconds).padStart(2, '0')}`
+    }
+
+    function parseDurationMs(text) {
+      const source = String(text ?? '')
+      let total = 0
+      const pattern = /(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s|小时|分钟|秒)/gi
+      let match
+      while ((match = pattern.exec(source)) !== null) {
+        const unit = match[2].toLowerCase()
+        const factor = unit.startsWith('h') || unit === '小时'
+          ? 3_600_000
+          : unit.startsWith('m') || unit === '分钟'
+            ? 60_000
+            : 1_000
+        total += Number(match[1]) * factor
+      }
+      if (total === 0) {
+        const sleep = source.match(/\bsleep\s+(\d+(?:\.\d+)?)\b/i)
+        if (sleep) total = Number(sleep[1]) * 1000
+      }
+      if (total === 0) {
+        const clock = source.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/)
+        if (clock) total = ((Number(clock[1]) * 60 + Number(clock[2])) * 60 + Number(clock[3] ?? 0)) * 1000
+      }
+      return total
+    }
+
+    function jobTimer(job) {
+      const text = `${job.label ?? ''} ${job.progress ?? ''} ${job.detail ?? ''}`
+      if (!/(timer|countdown|倒计时|\bsleep\s+\d)/i.test(text)) return null
+      const duration = parseDurationMs(text)
+      if (!duration) return null
+      return { duration, deadline: Number(job.startedAt) + duration }
+    }
+
+    function looksLikeDownload(job) {
+      const label = String(job.label ?? '')
+      return /(wget|aria2|git clone|pip download|Downloading|下载|\.zip|\.tar|\.whl)/i.test(label)
+        || /\bcurl\b[^\n]*\s(?:-o|--output|-O)\b/i.test(label)
+    }
+
+    function jobDownload(job, output) {
+      const text = `${job.label ?? ''}\n${output ?? ''}`
+      if (!looksLikeDownload(job) && !/(\d{1,3}(?:\.\d+)?)\s*%/.test(text)) return null
+      const percents = [...text.matchAll(/(\d{1,3}(?:\.\d+)?)\s*%/g)]
+      const percent = percents.length
+        ? Math.min(100, Math.max(0, Number(percents[percents.length - 1][1])))
+        : null
+      const speed = [...text.matchAll(/(\d+(?:\.\d+)?)\s*([KMG]i?B\/s)/gi)].at(-1)
+      const eta = text.match(/(?:ETA|剩余|left)\s*[:：]?\s*([0-9]+(?::[0-9]{2})?(?:\s*[hms])?)/i)
+      return {
+        percent,
+        speed: speed ? `${speed[1]} ${speed[2]}` : null,
+        eta: eta ? eta[1] : null
+      }
+    }
+
+    function jobStatusText(job, t) {
+      const status = String(job.status ?? '')
+      const key = `jobs.status.${status}`
+      const text = t(key)
+      return text === key ? status : text
+    }
+
+    function jobStatusColor(job, stuck) {
+      if (stuck) return 'var(--dsw-alias-state-error-primary)'
+      if (job.status === 'running') return 'var(--dsw-alias-state-business-primary)'
+      if (job.status === 'stopping') return 'var(--dsw-alias-state-warn-primary)'
+      if (job.status === 'completed') return 'var(--dsw-alias-state-success-primary)'
+      if (job.status === 'failed') return 'var(--dsw-alias-state-error-primary)'
+      return 'var(--dsw-alias-state-idle-primary)'
+    }
+
+    const JOBS_CSS = `
+      .dsa-jobs { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; }
+      .dsa-jobs-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+      .dsa-jobs-head .dsa-head-title { font-size: 13px; font-weight: 600; }
+      .dsa-jobs-head .dsa-head-spacer { flex: 1; }
+      .dsa-jobs-list { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 10px; }
+      .dsa-jobs-list::-webkit-scrollbar { width: 8px; }
+      .dsa-jobs-list::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l1); border-radius: 999px; }
+      .dsa-job-card { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); }
+      .dsa-job-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+      .dsa-job-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }
+      .dsa-job-title { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dsa-job-status { flex: none; font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .dsa-job-cmd { margin: 6px 0 0; padding: 6px 8px; border-radius: 7px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.5; max-height: 66px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+      .dsa-job-detail { margin-top: 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; }
+      .dsa-job-timer, .dsa-job-dl { margin-top: 8px; }
+      .dsa-job-timer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .dsa-job-bar { margin-top: 4px; height: 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); overflow: hidden; }
+      .dsa-job-bar i { display: block; height: 100%; border-radius: inherit; background: var(--dsw-alias-brand-primary); }
+      .dsa-job-bar i.dsa-job-indeterminate { width: 35%; animation: dsa-job-slide 1.2s ease-in-out infinite; }
+      @keyframes dsa-job-slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+      .dsa-job-dl-meta { margin-top: 4px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .dsa-job-alert { margin-top: 8px; padding: 6px 8px; border-radius: 7px; background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); color: var(--dsw-alias-state-error-primary); font-size: 12px; }
+      .dsa-job-meta { margin-top: 8px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .dsa-job-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; margin-top: 8px; }
+      .dsa-job-btn { border: 1px solid var(--dsw-alias-border-l1); background: transparent; color: var(--dsw-alias-label-secondary); border-radius: 7px; padding: 4px 9px; font-size: 12px; cursor: pointer; }
+      .dsa-job-btn:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-job-btn:disabled { opacity: .45; cursor: default; }
+      .dsa-job-btn-danger { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent); }
+      .dsa-job-log { margin: 8px 0 0; padding: 8px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; line-height: 1.5; max-height: 240px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+      .dsa-job-backdrop { position: absolute; inset: 0; z-index: 20; background: rgb(0 0 0 / 35%); display: grid; place-items: center; padding: 16px; }
+      .dsa-job-dialog { width: min(100%, 420px); max-height: 100%; overflow: auto; border-radius: 12px; background: var(--dsw-alias-bg-overlay); box-shadow: 0 12px 40px rgb(0 0 0 / 35%); padding: 14px; }
+      .dsa-job-dialog-title { font-size: 14px; font-weight: 600; }
+      .dsa-job-dialog-sub { margin-top: 4px; font-size: 12px; color: var(--dsw-alias-label-secondary); word-break: break-word; }
+      .dsa-job-reason { box-sizing: border-box; width: 100%; margin-top: 10px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; resize: vertical; outline: none; }
+      .dsa-job-reason:focus { border-color: var(--dsw-alias-brand-primary); }
+      .dsa-job-notify-title { margin-top: 12px; font-size: 12px; font-weight: 600; }
+      .dsa-job-radio { display: flex; align-items: flex-start; gap: 7px; margin-top: 7px; font-size: 12px; color: var(--dsw-alias-label-secondary); cursor: pointer; }
+      .dsa-job-radio input { margin-top: 2px; }
+      .dsa-job-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+    `
+
+    function JobsTab({ sessionId, t, useTabInfo, openSideAsk }) {
+      const info = useTabInfo()
+      const visible = info?.tab?.visible ?? true
+      const [jobs, setJobs] = React.useState([])
+      const [now, setNow] = React.useState(Date.now())
+      const [error, setError] = React.useState(null)
+      const [expanded, setExpanded] = React.useState(() => new Set())
+      const [outputs, setOutputs] = React.useState(() => new Map())
+      const [stopTarget, setStopTarget] = React.useState(null)
+      const [reason, setReason] = React.useState('')
+      const [notifyMode, setNotifyMode] = React.useState('inject')
+      const [busy, setBusy] = React.useState(false)
+      const [stopError, setStopError] = React.useState(null)
+      const expandedRef = React.useRef(expanded)
+      const lastChangeRef = React.useRef(new Map())
+
+      React.useEffect(() => {
+        expandedRef.current = expanded
+      }, [expanded])
+
+      const refreshJobs = React.useCallback(async () => {
+        try {
+          const response = await fetch(
+            `${ROUTE_JOBS}?sessionId=${encodeURIComponent(sessionId)}`,
+            { cache: 'no-store' }
+          )
+          const data = await response.json()
+          if (!response.ok || !data?.ok) throw new Error(data?.error || '加载失败')
+          const list = Array.isArray(data.jobs) ? data.jobs : []
+          setJobs(list)
+          setError(null)
+          return list
+        } catch (err) {
+          setError(String(err?.message ?? err))
+          return []
+        }
+      }, [sessionId])
+
+      const refreshOutput = React.useCallback(async (jobId) => {
+        try {
+          const response = await fetch(
+            `${ROUTE_JOB_OUTPUT}?sessionId=${encodeURIComponent(sessionId)}&jobId=${encodeURIComponent(jobId)}`,
+            { cache: 'no-store' }
+          )
+          const data = await response.json()
+          if (!response.ok || !data?.ok) return
+          const text = (data.chunks ?? []).map((chunk) => chunk.text ?? '').join('')
+          setOutputs((prev) => {
+            const next = new Map(prev)
+            next.set(jobId, text)
+            return next
+          })
+        } catch {
+          /* 输出读不到就保持旧值 */
+        }
+      }, [sessionId])
+
+      React.useEffect(() => {
+        if (!visible) return undefined
+        let disposed = false
+        let timer
+        const tick = async () => {
+          const list = await refreshJobs()
+          const ids = new Set(expandedRef.current)
+          for (const job of list) {
+            if (job.status === 'running' && looksLikeDownload(job)) ids.add(job.id)
+          }
+          for (const id of ids) await refreshOutput(id)
+          if (!disposed) timer = setTimeout(tick, JOBS_POLL_MS)
+        }
+        void tick()
+        const clock = setInterval(() => setNow(Date.now()), 1000)
+        return () => {
+          disposed = true
+          clearTimeout(timer)
+          clearInterval(clock)
+        }
+      }, [visible, refreshJobs, refreshOutput])
+
+      React.useEffect(() => {
+        const at = Date.now()
+        for (const job of jobs) {
+          const signature = `${job.status}|${job.progress ?? ''}|${job.detail ?? ''}|${job.output?.total ?? 0}`
+          const previous = lastChangeRef.current.get(job.id)
+          if (!previous || previous.signature !== signature) {
+            lastChangeRef.current.set(job.id, { signature, at })
+          }
+        }
+      }, [jobs])
+
+      const toggleLogs = (job) => {
+        setExpanded((prev) => {
+          const next = new Set(prev)
+          if (next.has(job.id)) next.delete(job.id)
+          else next.add(job.id)
+          return next
+        })
+        if (!outputs.has(job.id)) void refreshOutput(job.id)
+      }
+
+      const quote = (job) => {
+        const output = outputs.get(job.id) ?? ''
+        const lines = [
+          `${t('jobs.quote.title')}：${firstLine(job.label, 160)}`,
+          t('jobs.quote.status', { status: jobStatusText(job, t) }),
+          t('jobs.quote.command', { command: job.label })
+        ]
+        const tail = output.slice(-1200)
+        if (tail.trim()) lines.push(`${t('jobs.quote.output')}\n${tail}`)
+        draftWithQuote(sessionId, lines.join('\n'))
+        openSideAsk()
+        const state = sessionState(sessionId)
+        setTimeout(() => {
+          if (state.openIntent === 'thread') state.openIntent = null
+        }, 2000)
+      }
+
+      const openStop = (job) => {
+        setStopTarget(job)
+        setReason('')
+        setNotifyMode('inject')
+        setStopError(null)
+      }
+
+      const confirmStop = async () => {
+        if (!stopTarget || busy) return
+        setBusy(true)
+        setStopError(null)
+        try {
+          const response = await fetch(ROUTE_JOB_STOP, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              sessionId,
+              jobId: stopTarget.id,
+              reason,
+              notify: notifyMode
+            })
+          })
+          const data = await response.json()
+          if (!response.ok || !data?.ok) throw new Error(data?.error || t('jobs.stop.failed'))
+          setStopTarget(null)
+          await refreshJobs()
+        } catch (err) {
+          setStopError(String(err?.message ?? err))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const sorted = jobs.slice().sort((a, b) => {
+        const liveA = a.status === 'running' || a.status === 'stopping' ? 0 : 1
+        const liveB = b.status === 'running' || b.status === 'stopping' ? 0 : 1
+        return liveA - liveB || Number(b.startedAt) - Number(a.startedAt)
+      })
+
+      const list = sorted.length === 0
+        ? h(
+            'div',
+            { className: 'dsa-empty' },
+            h('span', { className: 'dsa-empty-icon' }, h(JobsGlyph, { size: 30 })),
+            h('div', { className: 'dsa-empty-title' }, t('jobs.empty'))
+          )
+        : sorted.map((job) => {
+            const output = outputs.get(job.id) ?? ''
+            const timer = jobTimer(job)
+            const download = jobDownload(job, output)
+            const lastChange = lastChangeRef.current.get(job.id)?.at ?? Number(job.startedAt)
+            const stuck = Boolean(timer && job.status === 'running'
+              && now > timer.deadline + 5000 && now - lastChange > 5000)
+            const remaining = timer ? timer.deadline - now : 0
+            const live = job.status === 'running' || job.status === 'stopping'
+            const timerRatio = timer
+              ? Math.min(100, Math.max(0, ((now - Number(job.startedAt)) / timer.duration) * 100))
+              : 0
+
+            return h(
+              'div',
+              { key: job.id, className: 'dsa-job-card' },
+              h(
+                'div',
+                { className: 'dsa-job-head' },
+                h('span', { className: 'dsa-job-dot', style: { background: jobStatusColor(job, stuck) } }),
+                h('span', { className: 'dsa-job-title', title: job.label }, firstLine(job.label, 90)),
+                h('span', { className: 'dsa-job-status' }, jobStatusText(job, t))
+              ),
+              h('pre', { className: 'dsa-job-cmd', title: job.label }, job.label),
+              job.progress || job.detail
+                ? h('div', { className: 'dsa-job-detail' }, job.progress ?? job.detail)
+                : null,
+              timer
+                ? h(
+                    'div',
+                    { className: 'dsa-job-timer' },
+                    h(
+                      'div',
+                      { className: 'dsa-job-timer-head' },
+                      h('span', null, t('jobs.timer')),
+                      h(
+                        'span',
+                        null,
+                        remaining >= 0
+                          ? t('jobs.remaining', { time: formatCountdown(remaining) })
+                          : t('jobs.overdue', { time: formatCountdown(-remaining) })
+                      )
+                    ),
+                    h('div', { className: 'dsa-job-bar' }, h('i', { style: { width: `${timerRatio}%` } }))
+                  )
+                : null,
+              download
+                ? h(
+                    'div',
+                    { className: 'dsa-job-dl' },
+                    h(
+                      'div',
+                      { className: 'dsa-job-bar' },
+                      download.percent === null
+                        ? h('i', { className: 'dsa-job-indeterminate' })
+                        : h('i', { style: { width: `${download.percent}%` } })
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsa-job-dl-meta' },
+                      download.percent === null
+                        ? t('jobs.download.unknown')
+                        : `${download.percent}%`,
+                      download.speed ? ` · ${download.speed}` : '',
+                      download.eta ? ` · ${t('jobs.eta', { eta: download.eta })}` : ''
+                    )
+                  )
+                : null,
+              stuck
+                ? h('div', { className: 'dsa-job-alert' }, `${t('jobs.stuck')}：${t('jobs.stuck.body')}`)
+                : null,
+              h(
+                'div',
+                { className: 'dsa-job-meta' },
+                `${t('jobs.started', { time: formatStamp(job.startedAt) })} · ${t('jobs.elapsed', {
+                  time: formatDuration(Number(job.finishedAt ?? now) - Number(job.startedAt))
+                })}`
+              ),
+              h(
+                'div',
+                { className: 'dsa-job-actions' },
+                h('button', { type: 'button', className: 'dsa-job-btn', onClick: () => toggleLogs(job) },
+                  expanded.has(job.id) ? t('jobs.hideLogs') : t('jobs.logs')),
+                h('button', { type: 'button', className: 'dsa-job-btn', onClick: () => quote(job) }, t('jobs.quote')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsa-job-btn dsa-job-btn-danger',
+                    disabled: !live,
+                    onClick: () => openStop(job)
+                  },
+                  t('jobs.stop')
+                )
+              ),
+              expanded.has(job.id)
+                ? h('pre', { className: 'dsa-job-log' },
+                    outputs.has(job.id) ? (output.slice(-20_000) || t('jobs.noOutput')) : t('menu.loading'))
+                : null
+            )
+          })
+
+      const dialog = stopTarget
+        ? h(
+            'div',
+            {
+              className: 'dsa-job-backdrop',
+              onClick: () => { if (!busy) setStopTarget(null) }
+            },
+            h(
+              'div',
+              { className: 'dsa-job-dialog', onClick: (event) => event.stopPropagation() },
+              h('div', { className: 'dsa-job-dialog-title' }, t('jobs.stop.title')),
+              h('div', { className: 'dsa-job-dialog-sub' }, firstLine(stopTarget.label, 160)),
+              h('textarea', {
+                className: 'dsa-job-reason',
+                rows: 3,
+                value: reason,
+                placeholder: t('jobs.stop.reasonPlaceholder'),
+                onChange: (event) => setReason(event.target.value)
+              }),
+              h('div', { className: 'dsa-job-notify-title' }, t('jobs.stop.notify')),
+              h(
+                'label',
+                { className: 'dsa-job-radio' },
+                h('input', {
+                  type: 'radio',
+                  name: 'dsa-job-notify',
+                  checked: notifyMode === 'inject',
+                  onChange: () => setNotifyMode('inject')
+                }),
+                t('jobs.stop.inject')
+              ),
+              h(
+                'label',
+                { className: 'dsa-job-radio' },
+                h('input', {
+                  type: 'radio',
+                  name: 'dsa-job-notify',
+                  checked: notifyMode === 'message',
+                  onChange: () => setNotifyMode('message')
+                }),
+                t('jobs.stop.message')
+              ),
+              stopError ? h('div', { className: 'dsa-job-alert' }, stopError) : null,
+              h(
+                'div',
+                { className: 'dsa-job-dialog-actions' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsa-job-btn',
+                    disabled: busy,
+                    onClick: () => setStopTarget(null)
+                  },
+                  t('jobs.stop.cancel')
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dsa-job-btn dsa-job-btn-danger',
+                    disabled: busy,
+                    onClick: confirmStop
+                  },
+                  t('jobs.stop.confirm')
+                )
+              )
+            )
+          )
+        : null
+
+      return h(
+        'div',
+        { className: 'dsa-jobs' },
+        h('style', null, JOBS_CSS),
+        h(
+          'div',
+          { className: 'dsa-jobs-head' },
+          h('span', { className: 'dsa-head-title' }, t('jobs.title')),
+          h('span', { className: 'dsa-count' }, jobs.length),
+          h('span', { className: 'dsa-head-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsa-icon-btn',
+              title: t('jobs.refresh'),
+              'aria-label': t('jobs.refresh'),
+              onClick: () => { void refreshJobs() }
+            },
+            '↻'
+          )
+        ),
+        error ? h('div', { className: 'dsa-job-alert', style: { margin: '8px 12px 0' } }, error) : null,
+        h('div', { className: 'dsa-jobs-list' }, list),
+        dialog
+      )
+    }
+
     // ── 页签 ────────────────────────────────────────────────────────────────
 
     function SideAskTab({ sessionId, t, useTabInfo }) {
@@ -1775,6 +2369,44 @@ window.__ModuleLoader__.load({
               ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS }, SideAskTab)
             ),
           'dsh-side-ask: 右侧边栏页签主体'
+        )
+
+        ctx.effect(
+          () =>
+            ctx.sidebarRightTabs.register({
+              id: JOBS_TAB_ID,
+              kind: JOBS_KIND,
+              keepMounted: true,
+              title: () => t('jobs.title'),
+              guide: [
+                {
+                  id: 'jobs',
+                  order: 41,
+                  title: () => t('jobs.title'),
+                  description: () => t('jobs.desc'),
+                  icon: JobsGlyph
+                }
+              ]
+            }),
+          'dsh-side-ask: 后台任务页签类型'
+        )
+
+        ctx.effect(
+          () =>
+            ctx.slots.inject('sidebar.right.pane.tab', () =>
+              ctx.slots.register(
+                {
+                  name: 'sidebar.right.pane.tab',
+                  key: JOBS_TAB_ID,
+                  locale: NS,
+                  inject: (sessionId) => ({
+                    openSideAsk: () => ctx.sidebarRight.openTab(KIND)
+                  })
+                },
+                JobsTab
+              )
+            ),
+          'dsh-side-ask: 后台任务页签主体'
         )
 
         ctx.effect(

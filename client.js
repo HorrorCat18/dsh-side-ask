@@ -738,7 +738,7 @@ window.__ModuleLoader__.load({
         }
 
         if (streamError) throw new Error(streamError)
-        if (!answer.text.trim()) throw new Error('模型没有返回内容')
+        if (!answer.text.trim()) throw new Error('模型没有给出文字回答，请重试或换一个模型')
       } catch (error) {
         if (controller.signal.aborted) {
           answer.stopped = true

@@ -39,7 +39,7 @@ const TOOL_TEXT_LIMIT = 2_500
 const MESSAGE_TEXT_LIMIT = 8_000
 
 /** 侧问回答的 token 上限。 */
-const ANSWER_MAX_TOKENS = 4_096
+const ANSWER_MAX_TOKENS = 8_192
 
 /** 单次侧问的兜底时限。 */
 const REQUEST_TIMEOUT_MS = 300_000
@@ -904,8 +904,12 @@ async function handleAsk(ctx, req, res) {
   req.on('close', () => controller.abort())
 
   let finished = false
+  let emittedText = false
+  const baseMessages = messages.slice()
+  const toolFindings = []
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      const allowTools = round < MAX_TOOL_ROUNDS - 1
       const textParts = []
       const calls = new Map()
       let finish = null
@@ -915,7 +919,7 @@ async function handleAsk(ctx, req, res) {
         model: route.model,
         system: SYSTEM_PROMPT,
         messages,
-        tools: READ_ONLY_TOOLS,
+        ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
         maxTokens: ANSWER_MAX_TOKENS,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
@@ -923,9 +927,10 @@ async function handleAsk(ctx, req, res) {
         purpose: 'side-ask'
       })) {
         if (chunk.type === 'text-delta') {
+          emittedText = true
           textParts.push(chunk.text)
           sseWrite(res, { type: 'delta', text: chunk.text })
-        } else if (chunk.type === 'tool-call-delta') {
+        } else if (chunk.type === 'tool-call-delta' && allowTools) {
           const key = chunk.id || `call-${round}-${calls.size}`
           let call = calls.get(key)
           if (!call) {
@@ -942,11 +947,18 @@ async function handleAsk(ctx, req, res) {
               message: finish.failure?.message || '模型调用失败'
             })
             finished = true
+          } else if (finish?.kind === 'max-tokens') {
+            sseWrite(res, {
+              type: 'error',
+              message: '模型在思考时用完输出上限，没有给出完整回答。可以换一个模型，或把问题拆小。'
+            })
+            finished = true
           }
         }
       }
 
       if (finished) break
+      if (!allowTools) break
       const usableCalls = [...calls.values()].filter((call) => call.name)
       if (usableCalls.length === 0) break
 
@@ -980,6 +992,7 @@ async function handleAsk(ctx, req, res) {
           isError = true
         }
         sseWrite(res, { type: 'tool', phase: 'done', name: call.name, label })
+        toolFindings.push({ label, output: clip(output, 4_000) })
         messages.push({
           role: 'tool',
           id: randomUUID(),
@@ -991,7 +1004,51 @@ async function handleAsk(ctx, req, res) {
       }
     }
 
-    if (!finished) sseWrite(res, { type: 'done' })
+    // 工具轮次用完了（或模型一直只调工具）却还没文字：用一份“纯消息”再要一次回答。
+    if (!finished && !emittedText) {
+      const findings = toolFindings
+        .map((entry) => `【${entry.label}】\n${entry.output}`)
+        .join('\n\n')
+      const finalMessages = findings
+        ? [...baseMessages, { role: 'user', content: [{ type: 'text', text: `工具查询结果：\n${findings}` }] }]
+        : baseMessages
+      let finish = null
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system: `${SYSTEM_PROMPT}\n这次请直接用文字回答用户，不要再调用任何工具。`,
+        messages: finalMessages,
+        maxTokens: ANSWER_MAX_TOKENS,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        signal: controller.signal,
+        sessionId,
+        purpose: 'side-ask'
+      })) {
+        if (chunk.type === 'text-delta') {
+          emittedText = true
+          sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'finish') {
+          finish = chunk.reason
+          if (finish?.kind === 'error' || finish?.kind === 'aborted') {
+            sseWrite(res, {
+              type: 'error',
+              message: finish.failure?.message || '模型调用失败'
+            })
+            finished = true
+          }
+        }
+      }
+    }
+
+    if (!finished) {
+      if (emittedText) sseWrite(res, { type: 'done' })
+      else {
+        sseWrite(res, {
+          type: 'error',
+          message: '模型没有给出文字回答，请重试或换一个模型。'
+        })
+      }
+    }
   } catch (error) {
     const message = controller.signal.aborted
       ? '侧问已停止或超时'

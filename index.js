@@ -789,7 +789,7 @@ async function handleJobStop(ctx, req, res) {
 
 // ── 后台任务标题 ──────────────────────────────────────────────────────────
 
-function cleanJobTitle(text) {
+function cleanJobTitle(text, maxChars = 24) {
   const first = String(text ?? '')
     .trim()
     .split('\n')
@@ -799,7 +799,7 @@ function cleanJobTitle(text) {
     .replace(/^[\s"'“”‘’`*#\-]+/u, '')
     .replace(/[\s"'“”‘’`*。.!！,，;；:：\-]+$/u, '')
     .replace(/\s+/g, ' ')
-    .slice(0, 24)
+    .slice(0, maxChars)
 }
 
 /** 让模型用“快速”模式给一个后台任务起 2-6 个字的标题。 */
@@ -820,6 +820,8 @@ async function handleJobTitle(ctx, req, res) {
   }
   const command = String(body?.command ?? '').trim().slice(0, 600)
   const titleMaxTokens = clampInt(body?.maxTokens, 16, 2048, 150)
+  const titleMinChars = clampInt(body?.minChars, 1, 12, 2)
+  const titleMaxChars = Math.max(titleMinChars, clampInt(body?.maxChars, 1, 20, 6))
   if (!command) {
     sendJson(res, 400, { ok: false, error: '缺少 command' })
     return
@@ -862,7 +864,7 @@ async function handleJobTitle(ctx, req, res) {
     '你是一个命名助手，只负责给后台任务起简短标题。',
     DEPTH_PROMPTS.quick,
     '结合主对话上下文理解这个任务在做什么，但不要复述上下文。',
-    '只输出 2-6 个汉字的标题，不要引号、不要解释、不要标点、不要换行。'
+    `只输出 ${titleMinChars}-${titleMaxChars} 个汉字的标题，不要引号、不要解释、不要标点、不要换行。`
   ].join('\n')
 
   const controller = new AbortController()
@@ -918,7 +920,7 @@ async function handleJobTitle(ctx, req, res) {
         }
       }
     }
-    const title = cleanJobTitle(text)
+    const title = cleanJobTitle(text, titleMaxChars)
     if (!title) {
       sendJson(res, 502, { ok: false, error: '模型没有给出标题', raw: String(text).slice(0, 200) })
       return

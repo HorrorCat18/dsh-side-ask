@@ -40,7 +40,7 @@ window.__ModuleLoader__.load({
     const JOB_TITLES_KEY = 'dsh.side-ask.job-titles.v1'
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
     const LIMITS_KEY = 'dsh.side-ask.limits.v1'
-    const DEFAULT_LIMITS = { titleMaxTokens: 150, roundMaxTokens: 8192 }
+    const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 2, titleMaxChars: 6, roundMaxTokens: 8192 }
 
     function clampTokenLimit(value, min, max, fallback) {
       const number = Math.floor(Number(value))
@@ -51,6 +51,11 @@ window.__ModuleLoader__.load({
     try {
       const raw = JSON.parse(window.localStorage.getItem(LIMITS_KEY) ?? 'null')
       requestLimits.titleMaxTokens = clampTokenLimit(raw?.titleMaxTokens, 16, 2048, DEFAULT_LIMITS.titleMaxTokens)
+      requestLimits.titleMinChars = clampTokenLimit(raw?.titleMinChars, 1, 12, DEFAULT_LIMITS.titleMinChars)
+      requestLimits.titleMaxChars = Math.max(
+        requestLimits.titleMinChars,
+        clampTokenLimit(raw?.titleMaxChars, 1, 20, DEFAULT_LIMITS.titleMaxChars)
+      )
       requestLimits.roundMaxTokens = clampTokenLimit(raw?.roundMaxTokens, 256, 65536, DEFAULT_LIMITS.roundMaxTokens)
     } catch {
       /* 坏数据用默认 */
@@ -58,6 +63,11 @@ window.__ModuleLoader__.load({
 
     function saveRequestLimits(next) {
       requestLimits.titleMaxTokens = clampTokenLimit(next?.titleMaxTokens, 16, 2048, DEFAULT_LIMITS.titleMaxTokens)
+      requestLimits.titleMinChars = clampTokenLimit(next?.titleMinChars, 1, 12, DEFAULT_LIMITS.titleMinChars)
+      requestLimits.titleMaxChars = Math.max(
+        requestLimits.titleMinChars,
+        clampTokenLimit(next?.titleMaxChars, 1, 20, DEFAULT_LIMITS.titleMaxChars)
+      )
       requestLimits.roundMaxTokens = clampTokenLimit(next?.roundMaxTokens, 256, 65536, DEFAULT_LIMITS.roundMaxTokens)
       try {
         window.localStorage.setItem(LIMITS_KEY, JSON.stringify(requestLimits))
@@ -109,8 +119,12 @@ window.__ModuleLoader__.load({
       'history.title': '侧边提问',
       'history.new': '新提问',
       'settings.title': '设置',
-      'settings.titleLimit': '后台任务起名输出上限',
-      'settings.roundLimit': '工具轮次每轮输出上限',
+      'settings.namingSection': '任务命名引擎',
+      'settings.toolSection': '工具轮次',
+      'settings.titleLimit': '输出上限',
+      'settings.roundLimit': '每轮输出上限',
+      'settings.titleMin': '名称长度下限',
+      'settings.titleMax': '名称长度上限',
       'settings.default': '默认 {value}',
       'settings.hint': '单位 tokens；保存后对之后的请求生效。',
       'settings.reset': '恢复默认',
@@ -216,8 +230,12 @@ window.__ModuleLoader__.load({
       'history.title': 'Side ask',
       'history.new': 'New question',
       'settings.title': 'Settings',
-      'settings.titleLimit': 'Job title output limit',
-      'settings.roundLimit': 'Tool round output limit',
+      'settings.namingSection': 'Task naming engine',
+      'settings.toolSection': 'Tool rounds',
+      'settings.titleLimit': 'Output limit',
+      'settings.roundLimit': 'Per-round output limit',
+      'settings.titleMin': 'Title length min',
+      'settings.titleMax': 'Title length max',
       'settings.default': 'Default {value}',
       'settings.hint': 'Tokens; applies to future requests.',
       'settings.reset': 'Reset defaults',
@@ -1148,6 +1166,11 @@ window.__ModuleLoader__.load({
       .dsa-settings-backdrop { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; padding: 16px; background: rgb(118 122 130 / 34%); backdrop-filter: blur(2px); }
       .dsa-settings-dialog { width: min(100%, 380px); max-height: 100%; overflow: auto; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-overlay); background: color-mix(in srgb, var(--dsw-alias-bg-overlay) 82%, #8a8f98 18%); box-shadow: 0 16px 48px rgb(0 0 0 / 35%); backdrop-filter: blur(14px) saturate(120%); color: var(--dsw-alias-label-primary); padding: 14px; }
       .dsa-settings-title { font-size: 14px; font-weight: 600; }
+      .dsa-settings-section { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+      .dsa-settings-section-title { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-secondary); white-space: nowrap; }
+      .dsa-settings-section-line { flex: 1; height: 1px; background: var(--dsw-alias-border-l1); }
+      .dsa-settings-row { display: flex; gap: 10px; }
+      .dsa-settings-row .dsa-settings-field { flex: 1; min-width: 0; }
       .dsa-settings-field { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; }
       .dsa-settings-label { font-size: 12px; color: var(--dsw-alias-label-primary); }
       .dsa-settings-input { box-sizing: border-box; width: 100%; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-bg-base) 74%, transparent); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; outline: none; }
@@ -1405,22 +1428,30 @@ window.__ModuleLoader__.load({
       const threads = state.threads.slice().sort((a, b) => b.updatedAt - a.updatedAt)
       const [settingsOpen, setSettingsOpen] = React.useState(false)
       const [titleLimit, setTitleLimit] = React.useState(String(requestLimits.titleMaxTokens))
+      const [titleMin, setTitleMin] = React.useState(String(requestLimits.titleMinChars))
+      const [titleMax, setTitleMax] = React.useState(String(requestLimits.titleMaxChars))
       const [roundLimit, setRoundLimit] = React.useState(String(requestLimits.roundMaxTokens))
 
       const openSettings = () => {
         setTitleLimit(String(requestLimits.titleMaxTokens))
+        setTitleMin(String(requestLimits.titleMinChars))
+        setTitleMax(String(requestLimits.titleMaxChars))
         setRoundLimit(String(requestLimits.roundMaxTokens))
         setSettingsOpen(true)
       }
       const saveSettings = () => {
         saveRequestLimits({
           titleMaxTokens: Number(titleLimit),
+          titleMinChars: Number(titleMin),
+          titleMaxChars: Number(titleMax),
           roundMaxTokens: Number(roundLimit)
         })
         setSettingsOpen(false)
       }
       const resetSettings = () => {
         setTitleLimit(String(DEFAULT_LIMITS.titleMaxTokens))
+        setTitleMin(String(DEFAULT_LIMITS.titleMinChars))
+        setTitleMax(String(DEFAULT_LIMITS.titleMaxChars))
         setRoundLimit(String(DEFAULT_LIMITS.roundMaxTokens))
       }
 
@@ -1436,6 +1467,12 @@ window.__ModuleLoader__.load({
               { className: 'dsa-settings-dialog', onClick: (event) => event.stopPropagation() },
               h('div', { className: 'dsa-settings-title' }, t('settings.title')),
               h(
+                'div',
+                { className: 'dsa-settings-section' },
+                h('span', { className: 'dsa-settings-section-title' }, t('settings.namingSection')),
+                h('span', { className: 'dsa-settings-section-line' })
+              ),
+              h(
                 'label',
                 { className: 'dsa-settings-field' },
                 h('span', { className: 'dsa-settings-label' }, t('settings.titleLimit')),
@@ -1449,6 +1486,46 @@ window.__ModuleLoader__.load({
                   onChange: (event) => setTitleLimit(event.target.value)
                 }),
                 h('span', { className: 'dsa-settings-hint' }, t('settings.default', { value: DEFAULT_LIMITS.titleMaxTokens }))
+              ),
+              h(
+                'div',
+                { className: 'dsa-settings-row' },
+                h(
+                  'label',
+                  { className: 'dsa-settings-field' },
+                  h('span', { className: 'dsa-settings-label' }, t('settings.titleMin')),
+                  h('input', {
+                    className: 'dsa-settings-input',
+                    type: 'number',
+                    min: 1,
+                    max: 12,
+                    step: 1,
+                    value: titleMin,
+                    onChange: (event) => setTitleMin(event.target.value)
+                  }),
+                  h('span', { className: 'dsa-settings-hint' }, t('settings.default', { value: DEFAULT_LIMITS.titleMinChars }))
+                ),
+                h(
+                  'label',
+                  { className: 'dsa-settings-field' },
+                  h('span', { className: 'dsa-settings-label' }, t('settings.titleMax')),
+                  h('input', {
+                    className: 'dsa-settings-input',
+                    type: 'number',
+                    min: 1,
+                    max: 20,
+                    step: 1,
+                    value: titleMax,
+                    onChange: (event) => setTitleMax(event.target.value)
+                  }),
+                  h('span', { className: 'dsa-settings-hint' }, t('settings.default', { value: DEFAULT_LIMITS.titleMaxChars }))
+                )
+              ),
+              h(
+                'div',
+                { className: 'dsa-settings-section' },
+                h('span', { className: 'dsa-settings-section-title' }, t('settings.toolSection')),
+                h('span', { className: 'dsa-settings-section-line' })
               ),
               h(
                 'label',
@@ -2378,7 +2455,9 @@ window.__ModuleLoader__.load({
                 body: JSON.stringify({
                   sessionId,
                   command: job.label,
-                  maxTokens: requestLimits.titleMaxTokens
+                  maxTokens: requestLimits.titleMaxTokens,
+                  minChars: requestLimits.titleMinChars,
+                  maxChars: requestLimits.titleMaxChars
                 })
               })
               const data = await response.json()

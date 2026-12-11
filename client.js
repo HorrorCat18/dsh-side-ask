@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       'msg.copied': '已复制',
       'select.quote': '引用文本',
       'select.ask': '侧边提问',
-      'select.question': '请解释这段内容：\n\n{quote}',
+      'quote.remove': '移除引用',
       'error.label': '侧边提问失败',
       'time.justNow': '刚刚',
       'time.minutesAgo': '{n} 分钟前',
@@ -133,7 +133,7 @@ window.__ModuleLoader__.load({
       'msg.copied': 'Copied',
       'select.quote': 'Quote',
       'select.ask': 'Side ask',
-      'select.question': 'Explain this passage:\n\n{quote}',
+      'quote.remove': 'Remove quote',
       'error.label': 'Side ask failed',
       'time.justNow': 'just now',
       'time.minutesAgo': '{n} min ago',
@@ -155,6 +155,7 @@ window.__ModuleLoader__.load({
         route: null,
         routeLoading: false,
         openIntent: null,
+        pendingQuote: null,
         prefs: { provider: null, model: null, reasoningEffort: null },
         catalog: null,
         catalogLoading: false,
@@ -171,13 +172,14 @@ window.__ModuleLoader__.load({
           (item) =>
             item &&
             (item.role === 'user' || item.role === 'assistant') &&
-            typeof item.text === 'string' &&
-            item.text.trim()
+            ((typeof item.text === 'string' && item.text.trim())
+              || (typeof item.quote === 'string' && item.quote.trim()))
         )
         .slice(-MAX_ITEMS)
         .map((item) => ({
           role: item.role,
-          text: item.text,
+          text: typeof item.text === 'string' ? item.text : '',
+          ...(typeof item.quote === 'string' && item.quote.trim() ? { quote: item.quote } : {}),
           at: Number(item.at) || fallback
         }))
     }
@@ -305,9 +307,15 @@ window.__ModuleLoader__.load({
           createdAt: thread.createdAt,
           updatedAt: thread.updatedAt,
           items: thread.items
-            .filter((item) => !item.pending && item.text && item.text.trim())
+            .filter((item) => !item.pending
+              && ((item.text && item.text.trim()) || (item.quote && item.quote.trim())))
             .slice(-MAX_ITEMS)
-            .map((item) => ({ role: item.role, text: item.text, at: item.at || Date.now() }))
+            .map((item) => ({
+              role: item.role,
+              text: item.text || '',
+              ...(item.quote ? { quote: item.quote } : {}),
+              at: item.at || Date.now()
+            }))
         }))
         window.localStorage.setItem(STORAGE_V2 + sessionId, JSON.stringify({ threads }))
       } catch {
@@ -330,6 +338,7 @@ window.__ModuleLoader__.load({
       const state = sessionState(sessionId)
       state.view = 'history'
       state.openIntent = null
+      state.pendingQuote = null
       notify(sessionId)
     }
 
@@ -337,6 +346,26 @@ window.__ModuleLoader__.load({
       const state = sessionState(sessionId)
       state.activeId = null
       state.view = 'thread'
+      state.pendingQuote = null
+      notify(sessionId)
+    }
+
+    /** 从主对话选中文字进入新建侧问草稿：只放引文，不发送。 */
+    function draftWithQuote(sessionId, text) {
+      const clean = String(text ?? '').trim().slice(0, 4000)
+      if (!clean) return
+      const state = sessionState(sessionId)
+      state.openIntent = 'thread'
+      state.activeId = null
+      state.view = 'thread'
+      state.pendingQuote = clean
+      notify(sessionId)
+    }
+
+    function clearPendingQuote(sessionId) {
+      const state = sessionState(sessionId)
+      if (state.pendingQuote === null) return
+      state.pendingQuote = null
       notify(sessionId)
     }
 
@@ -345,6 +374,7 @@ window.__ModuleLoader__.load({
       if (!state.threads.some((thread) => thread.id === threadId)) return
       state.activeId = threadId
       state.view = 'thread'
+      state.pendingQuote = null
       notify(sessionId)
     }
 
@@ -363,7 +393,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 新线程：先落标题，再发第一条问题。 */
-    function startThread(sessionId, question, title) {
+    function startThread(sessionId, question, title, userItem) {
       const state = sessionState(sessionId)
       const now = Date.now()
       const thread = {
@@ -381,7 +411,7 @@ window.__ModuleLoader__.load({
       state.threads = state.threads.slice(0, MAX_THREADS)
       state.activeId = thread.id
       state.view = 'thread'
-      void askThread(sessionId, thread.id, question)
+      void askThread(sessionId, thread.id, question, userItem)
       return thread
     }
 
@@ -507,7 +537,7 @@ window.__ModuleLoader__.load({
       return entry?.name || route.model
     }
 
-    async function askThread(sessionId, threadId, rawQuestion) {
+    async function askThread(sessionId, threadId, rawQuestion, userItem) {
       const state = sessionState(sessionId)
       const thread = state.threads.find((value) => value.id === threadId)
       if (!thread) return
@@ -516,12 +546,24 @@ window.__ModuleLoader__.load({
 
       // 本线程自己的历史（不含本轮问题），让追问能接上。
       const history = thread.items
-        .filter((item) => item.text && item.text.trim())
-        .map((item) => ({ role: item.role, text: item.text }))
+        .filter((item) => (item.text && item.text.trim()) || (item.quote && item.quote.trim()))
+        .map((item) => ({
+          role: item.role,
+          text: item.role === 'user' ? fullUserText(item) : item.text
+        }))
 
       const now = Date.now()
       const answer = { role: 'assistant', text: '', pending: true, at: now }
-      thread.items.push({ role: 'user', text: question, at: now }, answer)
+      const display = userItem ?? { role: 'user', text: question }
+      thread.items.push(
+        {
+          role: 'user',
+          text: display.text ?? '',
+          ...(display.quote ? { quote: display.quote } : {}),
+          at: now
+        },
+        answer
+      )
       thread.streaming = true
       thread.error = null
       thread.meta = null
@@ -828,6 +870,12 @@ window.__ModuleLoader__.load({
       @media (hover: none) { .dsa-copy { opacity: .8; } }
       .dsa-msg-user { align-items: flex-end; }
       .dsa-bubble { background: var(--dsw-alias-bg-layer-2); border-radius: 13px 13px 5px 13px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; max-width: 92%; }
+      .dsa-bubble .dsa-quote { padding: 0; margin-bottom: 6px; }
+      .dsa-quote { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px 0 12px; color: var(--dsw-alias-state-business-primary); font-size: 13px; line-height: 20px; }
+      .dsa-quote-mark { flex: none; width: 16px; height: 16px; display: grid; place-items: center; margin-top: 2px; }
+      .dsa-quote-text { flex: 1; min-width: 0; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: pre-wrap; word-break: break-word; }
+      .dsa-quote-remove { flex: none; width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%; background: transparent; color: inherit; cursor: pointer; font-size: 14px; line-height: 18px; opacity: .7; }
+      .dsa-quote-remove:hover { opacity: 1; background: var(--dsw-alias-interactive-bg-hover); }
       .dsa-answer { display: flex; gap: 8px; align-items: flex-start; }
       .dsa-answer-mark { flex: none; width: 20px; height: 20px; margin-top: 2px; display: grid; place-items: center; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
       .dsa-answer-body { min-width: 0; flex: 1; word-break: break-word; }
@@ -888,6 +936,51 @@ window.__ModuleLoader__.load({
       const days = Math.floor(hours / 24)
       if (days < 7) return t('time.daysAgo', { n: days })
       return new Date(Number(timestamp)).toLocaleDateString()
+    }
+
+    /** 与宿主 formatQuoteText 一致：每行加 >。 */
+    function formatQuote(text) {
+      return String(text ?? '').replace(/\r\n?/gu, '\n').split('\n').map((line) => `> ${line}`).join('\n')
+    }
+
+    /** 一条用户消息的模型可见文本（引文 + 用户追加的话）。 */
+    function fullUserText(item) {
+      const quote = item.quote ? formatQuote(item.quote) : ''
+      return [quote, item.text].filter(Boolean).join('\n\n')
+    }
+
+    /** 主对话同款引文：蓝色 + 引号图标，可带移除按钮。 */
+    function QuoteBlock({ text, removable, onRemove, t }) {
+      return h(
+        'div',
+        { className: 'dsa-quote' },
+        h(
+          'span',
+          { className: 'dsa-quote-mark', 'aria-hidden': true },
+          h(
+            'svg',
+            { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none' },
+            h('g', { transform: 'translate(6.8 2.4)' },
+              h('path', { d: 'M2.8125 0.583008L3.2002 1.16602C2.43912 1.6713 1.88491 2.41238 1.60547 3.25684H2.98926V6.70605H0V4.52148C1.96593e-05 2.70313 0.9109 1.00575 2.42578 0L2.8125 0.583008Z', fill: 'currentColor' }),
+              h('path', { d: 'M7.50781 0.583008L7.89551 1.16602C7.13443 1.6713 6.58022 2.41238 6.30078 3.25684H7.68457V6.70605H4.69531V4.52148C4.69533 2.70313 5.60621 1.00575 7.12109 0L7.50781 0.583008Z', fill: 'currentColor' })
+            )
+          )
+        ),
+        h('span', { className: 'dsa-quote-text', title: text }, text),
+        removable
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsa-quote-remove',
+                title: t('quote.remove'),
+                'aria-label': t('quote.remove'),
+                onClick: onRemove
+              },
+              '×'
+            )
+          : null
+      )
     }
 
     /** 消息时间：当天只显示 HH:MM，跨天补 M/D。 */
@@ -1046,7 +1139,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, activity, visible }) {
+    function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, quote, onRemoveQuote, activity, visible }) {
       const inputRef = React.useRef(null)
       const menuRef = React.useRef(null)
       const modelBtnRef = React.useRef(null)
@@ -1208,6 +1301,9 @@ window.__ModuleLoader__.load({
           'div',
           { className: 'dsa-card' },
           menu,
+          quote
+            ? h(QuoteBlock, { text: quote, removable: true, onRemove: onRemoveQuote, t })
+            : null,
           h('textarea', {
             ref: inputRef,
             className: 'dsa-draft',
@@ -1316,14 +1412,21 @@ window.__ModuleLoader__.load({
       }
 
       const send = (text) => {
-        const value = String(text ?? draft)
-        if (!value.trim() || thread?.streaming) return
+        const value = String(text ?? draft).trim()
+        const quote = thread ? null : state.pendingQuote
+        if ((!value && !quote) || thread?.streaming) return
         setDraft('')
         if (thread) {
           void askThread(sessionId, thread.id, value)
-        } else {
-          startThread(sessionId, value)
+          return
         }
+        const question = [quote ? formatQuote(quote) : '', value].filter(Boolean).join('\n\n')
+        startThread(sessionId, question, titleFrom(quote || value), {
+          role: 'user',
+          text: value,
+          ...(quote ? { quote } : {})
+        })
+        clearPendingQuote(sessionId)
       }
 
       const handleNew = () => {
@@ -1404,12 +1507,17 @@ window.__ModuleLoader__.load({
                   return h(
                     'div',
                     { className: 'dsa-msg dsa-msg-user', key: `u-${index}` },
-                    h('div', { className: 'dsa-bubble' }, item.text),
+                    h(
+                      'div',
+                      { className: 'dsa-bubble' },
+                      item.quote ? h(QuoteBlock, { text: item.quote, t }) : null,
+                      item.text ? h('div', { className: 'dsa-bubble-text' }, item.text) : null
+                    ),
                     h(
                       'div',
                       { className: 'dsa-msg-meta' },
                       h('span', { className: 'dsa-time' }, formatStamp(item.at)),
-                      h(CopyButton, { t, text: item.text })
+                      h(CopyButton, { t, text: fullUserText(item) })
                     )
                   )
                 }
@@ -1468,7 +1576,9 @@ window.__ModuleLoader__.load({
           onStop: () => thread && stopThread(sessionId, thread.id),
           onNew: handleNew,
           streaming: Boolean(thread?.streaming),
-          canSend: Boolean(draft.trim()),
+          canSend: Boolean(draft.trim() || (!thread && state.pendingQuote)),
+          quote: thread ? null : state.pendingQuote,
+          onRemoveQuote: () => clearPendingQuote(sessionId),
           activity: thread?.activity,
           visible
         })
@@ -1678,14 +1788,10 @@ window.__ModuleLoader__.load({
                   locale: NS,
                   inject: (sessionId) => ({
                     sideAsk: (text) => {
-                      const clean = String(text ?? '').trim().slice(0, 4000)
-                      if (!clean) return
-                      const state = sessionState(sessionId)
-                      state.openIntent = 'thread'
-                      const quoted = clean.split('\n').map((line) => `> ${line}`).join('\n')
-                      const question = t('select.question', { quote: quoted })
-                      startThread(sessionId, question, titleFrom(clean))
+                      if (!String(text ?? '').trim()) return
+                      draftWithQuote(sessionId, text)
                       ctx.sidebarRight.openTab(KIND)
+                      const state = sessionState(sessionId)
                       // 如果页签已经挂着，openIntent 不会在挂载时被消费，避免它一直留着影响下次重挂。
                       setTimeout(() => {
                         if (state.openIntent === 'thread') state.openIntent = null

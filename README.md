@@ -20,6 +20,10 @@
 - 存在浏览器 `localStorage` 的 `dsh.side-ask.threads.v2.<sessionId>`，按主对话 SessionId 隔离；旧版单线程键 `dsh.side-ask.thread.v1.*` 会自动迁移成一条历史。
 - 刷新页面后默认回到历史列表；侧边提问的问答不写入 Session 日志，也不出现在主对话里。
 
+## 侧边提问 + 后台任务分栏
+
+侧边提问页签现在是上下分栏：上半部分是历史/对话，下半部分是后台任务；中间的分隔条可以上下拖动，比例存在 `localStorage` 的 `dsh.side-ask.split-ratio.v1`。后台任务也可以从指南页单独打开成全高页签。
+
 ## 后台任务页签
 
 右侧栏新增「后台任务」页签（指南页里的第二张卡片），只列当前主对话的 DSH 后台任务（`ctx.jobs`）：

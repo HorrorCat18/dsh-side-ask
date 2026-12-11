@@ -36,6 +36,7 @@ window.__ModuleLoader__.load({
     const JOBS_TAB_ID = 'dsh-side-ask-jobs'
     const JOBS_KIND = 'sideask-jobs'
     const JOBS_POLL_MS = 1500
+    const SPLIT_STORAGE = 'dsh.side-ask.split-ratio.v1'
     /** 本地存储。 */
     const STORAGE_V2 = 'dsh.side-ask.threads.v2.'
     const STORAGE_V1 = 'dsh.side-ask.thread.v1.'
@@ -1975,6 +1976,15 @@ window.__ModuleLoader__.load({
       return 'var(--dsw-alias-state-idle-primary)'
     }
 
+    const SPLIT_CSS = `
+      .dsa-split { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+      .dsa-split-top { flex: none; min-height: 0; display: flex; flex-direction: column; }
+      .dsa-split-bottom { flex: 1; min-height: 0; overflow: hidden; border-top: 1px solid var(--dsw-alias-border-l1); }
+      .dsa-split-handle { flex: none; height: 8px; display: flex; align-items: center; justify-content: center; cursor: row-resize; background: var(--dsw-alias-bg-base); touch-action: none; }
+      .dsa-split-grip { width: 36px; height: 2px; border-radius: 999px; background: var(--dsw-alias-border-l2); }
+      .dsa-split-handle:hover .dsa-split-grip, .dsa-split-handle:active .dsa-split-grip { background: var(--dsw-alias-brand-primary); }
+    `
+
     const JOBS_CSS = `
       .dsa-jobs { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; }
       .dsa-jobs-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
@@ -2389,7 +2399,7 @@ window.__ModuleLoader__.load({
 
     // ── 页签 ────────────────────────────────────────────────────────────────
 
-    function SideAskTab({ sessionId, t, useTabInfo }) {
+    function SideAskTab({ sessionId, t, useTabInfo, openSideAsk }) {
       const info = useTabInfo()
       const visible = info?.tab?.visible ?? true
       const state = useSession(sessionId)
@@ -2416,26 +2426,90 @@ window.__ModuleLoader__.load({
         ? 'thread'
         : 'history'
 
-      if (view === 'history') {
-        return h(HistoryView, {
-          t,
-          state,
-          onOpen: (id) => openThread(sessionId, id),
-          onNew: () => newThreadView(sessionId),
-          onDelete: (id) => deleteThread(sessionId, id)
-        })
+      const [ratio, setRatio] = React.useState(() => {
+        const raw = Number(window.localStorage.getItem(SPLIT_STORAGE))
+        return Number.isFinite(raw) && raw >= 20 && raw <= 80 ? raw : 58
+      })
+      const splitRef = React.useRef(null)
+      const ratioRef = React.useRef(ratio)
+      const draggingRef = React.useRef(false)
+
+      React.useEffect(() => {
+        ratioRef.current = ratio
+      }, [ratio])
+
+      const onHandleDown = (event) => {
+        draggingRef.current = true
+        event.currentTarget.setPointerCapture?.(event.pointerId)
+        event.preventDefault()
+      }
+      const onHandleMove = (event) => {
+        if (!draggingRef.current || !splitRef.current) return
+        const rect = splitRef.current.getBoundingClientRect()
+        if (rect.height <= 0) return
+        const next = Math.min(80, Math.max(20, ((event.clientY - rect.top) / rect.height) * 100))
+        ratioRef.current = next
+        setRatio(next)
+      }
+      const onHandleUp = (event) => {
+        if (!draggingRef.current) return
+        draggingRef.current = false
+        try {
+          event.currentTarget.releasePointerCapture?.(event.pointerId)
+        } catch {
+          /* 指针捕获可能已释放 */
+        }
+        try {
+          window.localStorage.setItem(SPLIT_STORAGE, String(Math.round(ratioRef.current)))
+        } catch {
+          /* 存不下只影响下次默认比例 */
+        }
       }
 
-      return h(ThreadView, {
-        t,
-        state,
-        sessionId,
-        thread: activeThread ?? null,
-        onBack: () => showHistory(sessionId),
-        onDelete: (id) => deleteThread(sessionId, id),
-        onNew: () => newThreadView(sessionId),
-        visible
-      })
+      const content = view === 'history'
+        ? h(HistoryView, {
+            t,
+            state,
+            onOpen: (id) => openThread(sessionId, id),
+            onNew: () => newThreadView(sessionId),
+            onDelete: (id) => deleteThread(sessionId, id)
+          })
+        : h(ThreadView, {
+            t,
+            state,
+            sessionId,
+            thread: activeThread ?? null,
+            onBack: () => showHistory(sessionId),
+            onDelete: (id) => deleteThread(sessionId, id),
+            onNew: () => newThreadView(sessionId),
+            visible
+          })
+
+      return h(
+        'div',
+        { className: 'dsa-split', ref: splitRef },
+        h('style', null, SPLIT_CSS),
+        h('div', { className: 'dsa-split-top', style: { height: `${ratio}%` } }, content),
+        h(
+          'div',
+          {
+            className: 'dsa-split-handle',
+            role: 'separator',
+            'aria-orientation': 'horizontal',
+            'aria-valuenow': Math.round(ratio),
+            onPointerDown: onHandleDown,
+            onPointerMove: onHandleMove,
+            onPointerUp: onHandleUp,
+            onPointerCancel: onHandleUp
+          },
+          h('span', { className: 'dsa-split-grip' })
+        ),
+        h(
+          'div',
+          { className: 'dsa-split-bottom' },
+          h(JobsTab, { sessionId, t, useTabInfo, openSideAsk })
+        )
+      )
     }
 
     // ── 主对话选中文字时的两个动作 ──────────────────────────────────────────
@@ -2574,7 +2648,17 @@ window.__ModuleLoader__.load({
         ctx.effect(
           () =>
             ctx.slots.inject('sidebar.right.pane.tab', () =>
-              ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS }, SideAskTab)
+              ctx.slots.register(
+                {
+                  name: 'sidebar.right.pane.tab',
+                  key: TAB_ID,
+                  locale: NS,
+                  inject: (sessionId) => ({
+                    openSideAsk: () => ctx.sidebarRight.openTab(KIND)
+                  })
+                },
+                SideAskTab
+              )
             ),
           'dsh-side-ask: 右侧边栏页签主体'
         )

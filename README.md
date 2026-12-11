@@ -20,6 +20,20 @@
 - 存在浏览器 `localStorage` 的 `dsh.side-ask.threads.v2.<sessionId>`，按主对话 SessionId 隔离；旧版单线程键 `dsh.side-ask.thread.v1.*` 会自动迁移成一条历史。
 - 刷新页面后默认回到历史列表；侧边提问的问答不写入 Session 日志，也不出现在主对话里。
 
+## 后台任务页签
+
+右侧栏新增「后台任务」页签（指南页里的第二张卡片），只列当前主对话的 DSH 后台任务（`ctx.jobs`）：
+
+- 每张卡显示任务名（命令）、状态、开始时间与已运行时长；展开可看输出日志（尾部 20KB，自动刷新）。
+- 倒计时：从 `sleep 60`、`1m 15s timer` 这类命令/进度里解析时长，按 `startedAt` 显示剩余时间；超过 deadline 后 5 秒仍无输出/状态变化 → 标「疑似卡死」。
+- 下载：命令或输出里出现 curl/wget/aria2/git clone 等，解析 `%`、速度、ETA 显示进度条；解析不到就显示「进度未知」。
+- 停止：弹窗可选填原因；再选通知方式——
+  - 只注入上下文（`agent.inject`，不触发回答）；
+  - 发消息并让主 Agent 回复（先 `agent.cancel` 停掉当前思考，再 `agent.followup`）。
+- 引用：每张卡的「侧边提问」把任务名、状态、命令和最近输出作为蓝色引文插进侧边提问草稿，不自动发送。
+
+> 倒计时/下载都是启发式解析（label + 输出），DSH 的 JobView 没有结构化字段；解析不到就当普通任务。
+
 ## 选中文字动作
 
 主对话选中文字时，原「引用文本」动作由 `message-quotes` 注册在 `conversation.chat.text-interaction` 的 `quote` 键上。本插件在该键上以 `priority: -1` 覆盖同一表面，渲染两个按钮：

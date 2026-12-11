@@ -1145,12 +1145,12 @@ window.__ModuleLoader__.load({
 
     const CSS = `
       .dsa-root { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.6; }
-      .dsa-settings-backdrop { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; padding: 16px; background: rgb(0 0 0 / 35%); }
-      .dsa-settings-dialog { width: min(100%, 380px); max-height: 100%; overflow: auto; border-radius: 12px; background: var(--dsw-alias-bg-overlay); box-shadow: 0 12px 40px rgb(0 0 0 / 35%); padding: 14px; }
+      .dsa-settings-backdrop { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; padding: 16px; background: rgb(118 122 130 / 34%); backdrop-filter: blur(2px); }
+      .dsa-settings-dialog { width: min(100%, 380px); max-height: 100%; overflow: auto; border-radius: 12px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-overlay); background: color-mix(in srgb, var(--dsw-alias-bg-overlay) 82%, #8a8f98 18%); box-shadow: 0 16px 48px rgb(0 0 0 / 35%); backdrop-filter: blur(14px) saturate(120%); color: var(--dsw-alias-label-primary); padding: 14px; }
       .dsa-settings-title { font-size: 14px; font-weight: 600; }
       .dsa-settings-field { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; }
       .dsa-settings-label { font-size: 12px; color: var(--dsw-alias-label-primary); }
-      .dsa-settings-input { box-sizing: border-box; width: 100%; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; outline: none; }
+      .dsa-settings-input { box-sizing: border-box; width: 100%; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: color-mix(in srgb, var(--dsw-alias-bg-base) 74%, transparent); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; outline: none; }
       .dsa-settings-input:focus { border-color: var(--dsw-alias-brand-primary); }
       .dsa-settings-hint { font-size: 11px; color: var(--dsw-alias-label-secondary); }
       .dsa-settings-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
@@ -1599,13 +1599,13 @@ window.__ModuleLoader__.load({
       return h(
         'svg',
         { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
-        h('circle', { cx: 8, cy: 8, r: 2.2, stroke: 'currentColor', strokeWidth: 1.2 }),
         h('path', {
-          d: 'M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1',
+          d: 'M6.6 1.6h2.8l.3 1.4 1.1.5 1.2-.8 2 2-.8 1.2.5 1.1 1.4.3v2.8l-1.4.3-.5 1.1.8 1.2-2 2-1.2-.8-1.1.5-.3 1.4H6.6l-.3-1.4-1.1-.5-1.2.8-2-2 .8-1.2-.5-1.1-1.4-.3V6.6l1.4-.3.5-1.1-.8-1.2 2-2 1.2.8 1.1-.5.3-1.4Z',
           stroke: 'currentColor',
-          strokeWidth: 1.2,
-          strokeLinecap: 'round'
-        })
+          strokeWidth: 1.1,
+          strokeLinejoin: 'round'
+        }),
+        h('circle', { cx: 8, cy: 8, r: 2.1, stroke: 'currentColor', strokeWidth: 1.2 })
       )
     }
 

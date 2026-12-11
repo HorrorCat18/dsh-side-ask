@@ -1,6 +1,22 @@
 # 侧边提问 · dsh-side-ask
 
+> 把追问放进侧边栏：继承主对话上下文，不打断主 Agent，还能顺手盯后台任务。
+>
+> 完整市场文案（中英双语、功能亮点、Token 经济性）见 [MARKETING.md](MARKETING.md)。
+
 右侧边栏的「侧边提问」页签：点开后先看历史提问列表，再新建或继续一条；回答读取主对话上下文，但不写入、不打断主对话。输入卡片按 DSH 主输入框的样式做（圆角卡片、无边框输入区、只读标识、模型名、蓝色圆形发送键）。
+
+## 安装
+
+```bash
+# 发布到 npm 后
+dsh plugin --profile web add dsh-side-ask
+
+# 本地开发
+dsh plugin --profile web add /home/hithcat/下载/dsh-side-ask
+```
+
+要求 DSH `>= 0.2.2-alpha.2`，web profile。
 
 ## 用法
 

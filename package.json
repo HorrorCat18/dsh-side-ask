@@ -18,7 +18,8 @@
     "locale/*.json",
     "icon.svg",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "dsh": {
     "bundle": {
@@ -47,5 +48,13 @@
   },
   "scripts": {
     "check": "node --check index.js && node --check client.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HorrorCat18/dsh-side-ask.git"
+  },
+  "homepage": "https://github.com/HorrorCat18/dsh-side-ask#readme",
+  "bugs": {
+    "url": "https://github.com/HorrorCat18/dsh-side-ask/issues"
   }
 }

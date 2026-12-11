@@ -145,6 +145,7 @@ window.__ModuleLoader__.load({
       'jobs.eta': '剩余 {eta}',
       'jobs.started': '开始于 {time}',
       'jobs.elapsed': '已运行 {time}',
+      'jobs.ran': '运行 {time}',
       'jobs.status.running': '运行中',
       'jobs.status.stopping': '停止中',
       'jobs.status.completed': '已完成',
@@ -242,6 +243,7 @@ window.__ModuleLoader__.load({
       'jobs.eta': '{eta} left',
       'jobs.started': 'Started {time}',
       'jobs.elapsed': 'Running {time}',
+      'jobs.ran': 'Ran {time}',
       'jobs.status.running': 'Running',
       'jobs.status.stopping': 'Stopping',
       'jobs.status.completed': 'Completed',
@@ -2029,13 +2031,16 @@ window.__ModuleLoader__.load({
 
     function looksLikeDownload(job) {
       const label = String(job.label ?? '')
-      return /(wget|aria2|git clone|pip download|Downloading|下载|\.zip|\.tar|\.whl)/i.test(label)
+      return /(wget|aria2c?|git\s+clone|pip\s+download)\b/i.test(label)
         || /\bcurl\b[^\n]*\s(?:-o|--output|-O)\b/i.test(label)
     }
 
     function jobDownload(job, output) {
       const text = `${job.label ?? ''}\n${output ?? ''}`
-      if (!looksLikeDownload(job) && !/(\d{1,3}(?:\.\d+)?)\s*%/.test(text)) return null
+      const downloadish = looksLikeDownload(job)
+        || /(Downloading|下载中?)/i.test(text)
+        || (/\d{1,3}(?:\.\d+)?\s*%/.test(text) && /(?:[KMG]i?B\/s|ETA)/i.test(text))
+      if (!downloadish) return null
       const percents = [...text.matchAll(/(\d{1,3}(?:\.\d+)?)\s*%/g)]
       const percent = percents.length
         ? Math.min(100, Math.max(0, Number(percents[percents.length - 1][1])))
@@ -2410,10 +2415,13 @@ window.__ModuleLoader__.load({
                 : null,
               h(
                 'div',
-                { className: 'dsa-job-meta' },
-                `${t('jobs.started', { time: formatStamp(job.startedAt) })} · ${t('jobs.elapsed', {
-                  time: formatDuration(Number(job.finishedAt ?? now) - Number(job.startedAt))
-                })}`
+                {
+                  className: 'dsa-job-meta',
+                  title: `${new Date(Number(job.startedAt)).toLocaleString()}${job.finishedAt ? ` → ${new Date(Number(job.finishedAt)).toLocaleString()}` : ''}`
+                },
+                `${t('jobs.started', { time: formatStamp(job.startedAt) })} · ${job.finishedAt
+                  ? t('jobs.ran', { time: formatDuration(Number(job.finishedAt) - Number(job.startedAt)) })
+                  : t('jobs.elapsed', { time: formatDuration(now - Number(job.startedAt)) })}`
               ),
               h(
                 'div',

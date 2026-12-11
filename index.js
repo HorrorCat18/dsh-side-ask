@@ -801,6 +801,13 @@ function handleSessionInfo(ctx, req, res) {
   sendJson(res, 200, { ok: true, provider: route?.provider ?? null, model: route?.model ?? null })
 }
 
+function addUsage(total, usage) {
+  if (!usage || typeof usage !== 'object') return
+  for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
+    total[key] = (total[key] ?? 0) + (Number(usage[key]) || 0)
+  }
+}
+
 async function handleAsk(ctx, req, res) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, { allow: 'POST,OPTIONS' })
@@ -905,6 +912,15 @@ async function handleAsk(ctx, req, res) {
 
   let finished = false
   let emittedText = false
+  let usageSeen = false
+  const usageTotals = {
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0
+  }
   const baseMessages = messages.slice()
   const toolFindings = []
   try {
@@ -939,6 +955,9 @@ async function handleAsk(ctx, req, res) {
           }
           if (chunk.name) call.name = chunk.name
           call.arguments += chunk.argumentsDelta ?? ''
+        } else if (chunk.type === 'usage') {
+          addUsage(usageTotals, chunk.usage)
+          usageSeen = true
         } else if (chunk.type === 'finish') {
           finish = chunk.reason
           if (finish?.kind === 'error' || finish?.kind === 'aborted') {
@@ -1027,6 +1046,9 @@ async function handleAsk(ctx, req, res) {
         if (chunk.type === 'text-delta') {
           emittedText = true
           sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'usage') {
+          addUsage(usageTotals, chunk.usage)
+          usageSeen = true
         } else if (chunk.type === 'finish') {
           finish = chunk.reason
           if (finish?.kind === 'error' || finish?.kind === 'aborted') {
@@ -1039,6 +1061,8 @@ async function handleAsk(ctx, req, res) {
         }
       }
     }
+
+    if (usageSeen) sseWrite(res, { type: 'usage', usage: usageTotals })
 
     if (!finished) {
       if (emittedText) sseWrite(res, { type: 'done' })

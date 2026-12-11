@@ -86,6 +86,8 @@ window.__ModuleLoader__.load({
       'status.stopped': '已停止',
       'msg.copy': '复制',
       'msg.copied': '已复制',
+      'msg.usage': '用量 {total}',
+      'msg.usage.title': '输入 {input} · 输出 {output}',
       'select.quote': '引用文本',
       'select.ask': '侧边提问',
       'quote.remove': '移除引用',
@@ -174,6 +176,8 @@ window.__ModuleLoader__.load({
       'status.stopped': 'Stopped',
       'msg.copy': 'Copy',
       'msg.copied': 'Copied',
+      'msg.usage': 'Usage {total}',
+      'msg.usage.title': 'Input {input} · output {output}',
       'select.quote': 'Quote',
       'select.ask': 'Side ask',
       'quote.remove': 'Remove quote',
@@ -260,6 +264,7 @@ window.__ModuleLoader__.load({
           role: item.role,
           text: typeof item.text === 'string' ? item.text : '',
           ...(typeof item.quote === 'string' && item.quote.trim() ? { quote: item.quote } : {}),
+          ...(sanitizeUsage(item.usage) ? { usage: sanitizeUsage(item.usage) } : {}),
           at: Number(item.at) || fallback
         }))
     }
@@ -394,6 +399,7 @@ window.__ModuleLoader__.load({
               role: item.role,
               text: item.text || '',
               ...(item.quote ? { quote: item.quote } : {}),
+              ...(item.usage ? { usage: item.usage } : {}),
               at: item.at || Date.now()
             }))
         }))
@@ -724,6 +730,9 @@ window.__ModuleLoader__.load({
               } else if (event.type === 'delta' && typeof event.text === 'string') {
                 answer.text += event.text
                 flush(false)
+              } else if (event.type === 'usage' && event.usage) {
+                answer.usage = sanitizeUsage(event.usage) ?? answer.usage
+                notify(sessionId)
               } else if (event.type === 'tool') {
                 thread.activity = event.phase === 'start'
                   ? String(event.label || event.name || '')
@@ -940,15 +949,16 @@ window.__ModuleLoader__.load({
       .dsa-scroll::-webkit-scrollbar { width: 8px; }
       .dsa-scroll::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l1); border-radius: 999px; }
       .dsa-msg { display: flex; flex-direction: column; max-width: 100%; }
-      .dsa-msg-meta { display: flex; align-items: center; gap: 2px; margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .dsa-msg-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
       .dsa-msg-meta-assistant { padding-left: 28px; }
-      .dsa-msg-user .dsa-msg-meta { justify-content: flex-end; }
-      .dsa-time { padding: 0 3px; opacity: .8; }
-      .dsa-copy { display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; opacity: 0; transition: opacity .12s ease; }
+      .dsa-time { margin-left: auto; padding: 0 3px; opacity: .8; }
+      .dsa-copy { display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; opacity: .75; transition: opacity .12s ease, background-color .12s ease; }
       .dsa-msg:hover .dsa-copy, .dsa-copy:focus-visible { opacity: 1; }
       .dsa-copy:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
-      @media (hover: none) { .dsa-copy { opacity: .8; } }
+      .dsa-usage { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 16px; white-space: nowrap; }
+      @media (hover: none) { .dsa-copy { opacity: .9; } }
       .dsa-msg-user { align-items: flex-end; }
+      .dsa-msg-user .dsa-msg-meta { width: 100%; }
       .dsa-bubble { background: var(--dsw-alias-bg-layer-2); border-radius: 13px 13px 5px 13px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; max-width: 92%; }
       .dsa-bubble .dsa-quote { padding: 0; margin-bottom: 6px; }
       .dsa-quote { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px 0 12px; color: var(--dsw-alias-state-business-primary); font-size: 13px; line-height: 20px; }
@@ -1016,6 +1026,34 @@ window.__ModuleLoader__.load({
       const days = Math.floor(hours / 24)
       if (days < 7) return t('time.daysAgo', { n: days })
       return new Date(Number(timestamp)).toLocaleDateString()
+    }
+
+    function formatTokenCount(value) {
+      const number = Number(value) || 0
+      if (number >= 1_000_000) return `${(number / 1_000_000).toFixed(1)}M`
+      if (number >= 10_000) return `${Math.round(number / 1000)}k`
+      if (number >= 1_000) return `${(number / 1000).toFixed(1)}k`
+      return String(number)
+    }
+
+    function sanitizeUsage(value) {
+      if (!value || typeof value !== 'object') return undefined
+      const out = {}
+      for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
+        const number = Number(value[key])
+        if (Number.isFinite(number) && number > 0) out[key] = number
+      }
+      return Object.keys(out).length > 0 ? out : undefined
+    }
+
+    function UsageGlyph() {
+      return h(
+        'svg',
+        { width: 10, height: 10, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('ellipse', { cx: 8, cy: 3.8, rx: 4.6, ry: 1.8, stroke: 'currentColor', strokeWidth: 1.1 }),
+        h('path', { d: 'M3.4 3.8v8.4c0 1 2.1 1.8 4.6 1.8s4.6-.8 4.6-1.8V3.8', stroke: 'currentColor', strokeWidth: 1.1 }),
+        h('path', { d: 'M3.4 8c0 1 2.1 1.8 4.6 1.8S12.6 9 12.6 8', stroke: 'currentColor', strokeWidth: 1.1 })
+      )
     }
 
     /** 与宿主 formatQuoteText 一致：每行加 >。 */
@@ -1596,8 +1634,8 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { className: 'dsa-msg-meta' },
-                      h('span', { className: 'dsa-time' }, formatStamp(item.at)),
-                      h(CopyButton, { t, text: fullUserText(item) })
+                      h(CopyButton, { t, text: fullUserText(item) }),
+                      h('span', { className: 'dsa-time' }, formatStamp(item.at))
                     )
                   )
                 }
@@ -1630,8 +1668,27 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'dsa-msg-meta dsa-msg-meta-assistant' },
-                    h('span', { className: 'dsa-time' }, formatStamp(item.at)),
-                    item.text ? h(CopyButton, { t, text: item.text }) : null
+                    item.text ? h(CopyButton, { t, text: item.text }) : null,
+                    item.usage
+                      ? h(
+                          'span',
+                          {
+                            className: 'dsa-usage',
+                            title: t('msg.usage.title', {
+                              input: item.usage.inputTokens ?? 0,
+                              output: item.usage.outputTokens ?? 0
+                            })
+                          },
+                          h(UsageGlyph),
+                          t('msg.usage', {
+                            total: formatTokenCount(
+                              item.usage.totalTokens
+                                ?? ((item.usage.inputTokens ?? 0) + (item.usage.outputTokens ?? 0))
+                            )
+                          })
+                        )
+                      : null,
+                    h('span', { className: 'dsa-time' }, formatStamp(item.at))
                   )
                 )
               })

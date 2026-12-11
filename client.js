@@ -783,34 +783,162 @@ window.__ModuleLoader__.load({
       return sessionState(sessionId)
     }
 
-    // ── 轻量文本渲染：只认 ``` 代码块和 `行内代码` ─────────────────────────
+    // ── Markdown 渲染（标题 / 列表 / 引用 / 粗斜体 / 行内代码 / 链接 / 代码块）──
 
-    function renderInline(text, keyPrefix) {
-      const pieces = String(text).split('`')
-      return pieces.map((piece, index) =>
-        index % 2 === 1
-          ? h('code', { key: `${keyPrefix}-c${index}`, className: 'dsa-inline-code' }, piece)
-          : h('span', { key: `${keyPrefix}-t${index}` }, piece)
-      )
+    function safeHref(url) {
+      const value = String(url ?? '').trim()
+      if (/^(https?:|mailto:)/i.test(value)) return value
+      if (value.startsWith('#') || value.startsWith('/')) return value
+      return '#'
     }
 
-    function renderText(text) {
-      const parts = String(text).split('```')
-      return parts.map((part, index) => {
-        if (index % 2 === 1) {
-          const body = part.replace(/^[A-Za-z0-9_+-]*\r?\n/, '')
-          return h(
-            'pre',
-            { key: `code-${index}`, className: 'dsa-code' },
-            h('code', null, body.replace(/\n$/, ''))
-          )
+    function renderInline(text, keyPrefix) {
+      const value = String(text ?? '')
+      const nodes = []
+      const pattern = /(`[^`\n]*`|\*\*[^*\n]+\*\*|\*[^*\n]+\*|~~[^~\n]+~~|\[[^\]\n]+\]\([^)\s]+\))/g
+      let last = 0
+      let match
+      let index = 0
+      while ((match = pattern.exec(value)) !== null) {
+        if (match.index > last) nodes.push(value.slice(last, match.index))
+        const token = match[0]
+        const key = `${keyPrefix}-i${index}`
+        index += 1
+        if (token.startsWith('`')) {
+          nodes.push(h('code', { key, className: 'dsa-inline-code' }, token.slice(1, -1)))
+        } else if (token.startsWith('**')) {
+          nodes.push(h('strong', { key }, token.slice(2, -2)))
+        } else if (token.startsWith('~~')) {
+          nodes.push(h('del', { key }, token.slice(2, -2)))
+        } else if (token.startsWith('*')) {
+          nodes.push(h('em', { key }, token.slice(1, -1)))
+        } else {
+          const link = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/)
+          if (link) {
+            nodes.push(
+              h(
+                'a',
+                { key, href: safeHref(link[2]), target: '_blank', rel: 'noreferrer noopener' },
+                link[1]
+              )
+            )
+          } else {
+            nodes.push(token)
+          }
         }
-        return h(
-          'span',
-          { key: `text-${index}`, className: 'dsa-plain' },
-          renderInline(part, `p${index}`)
+        last = pattern.lastIndex
+      }
+      if (last < value.length) nodes.push(value.slice(last))
+      return nodes
+    }
+
+    function renderMarkdown(text) {
+      const source = String(text ?? '')
+      const nodes = []
+      let paragraph = []
+      let key = 0
+      const nextKey = (prefix) => `${prefix}-${key++}`
+      const flush = () => {
+        if (paragraph.length === 0) return
+        nodes.push(
+          h('p', { key: nextKey('p') }, renderInline(paragraph.join('\n'), nextKey('pi')))
         )
-      })
+        paragraph = []
+      }
+
+      const parts = source.split('```')
+      for (let partIndex = 0; partIndex < parts.length; partIndex += 1) {
+        if (partIndex % 2 === 1) {
+          flush()
+          const body = parts[partIndex]
+            .replace(/^[A-Za-z0-9_+-]*\r?\n/, '')
+            .replace(/\n$/, '')
+          nodes.push(h('pre', { key: nextKey('code'), className: 'dsa-code' }, h('code', null, body)))
+          continue
+        }
+
+        const lines = parts[partIndex].split('\n')
+        for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+          const line = lines[lineIndex]
+          if (!line.trim()) {
+            flush()
+            continue
+          }
+
+          const heading = line.match(/^(#{1,6})\s+(.*)$/)
+          if (heading) {
+            flush()
+            const level = heading[1].length
+            nodes.push(
+              h(
+                `h${level}`,
+                { key: nextKey('h'), className: `dsa-md-h dsa-md-h${level}` },
+                renderInline(heading[2], nextKey('hi'))
+              )
+            )
+            continue
+          }
+
+          if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+            flush()
+            nodes.push(h('hr', { key: nextKey('hr'), className: 'dsa-md-hr' }))
+            continue
+          }
+
+          if (/^\s*>/.test(line)) {
+            flush()
+            const quote = []
+            while (lineIndex < lines.length && /^\s*>/.test(lines[lineIndex])) {
+              quote.push(lines[lineIndex].replace(/^\s*>\s?/, ''))
+              lineIndex += 1
+            }
+            lineIndex -= 1
+            nodes.push(
+              h(
+                'blockquote',
+                { key: nextKey('q'), className: 'dsa-md-quote' },
+                renderInline(quote.join('\n'), nextKey('qi'))
+              )
+            )
+            continue
+          }
+
+          const unordered = line.match(/^\s*[-*+]\s+(.*)$/)
+          const ordered = line.match(/^\s*\d+[.)]\s+(.*)$/)
+          if (unordered || ordered) {
+            flush()
+            const isOrdered = Boolean(ordered)
+            const items = []
+            while (lineIndex < lines.length) {
+              const item = isOrdered
+                ? lines[lineIndex].match(/^\s*\d+[.)]\s+(.*)$/)
+                : lines[lineIndex].match(/^\s*[-*+]\s+(.*)$/)
+              if (!item) break
+              items.push(item[1])
+              lineIndex += 1
+            }
+            lineIndex -= 1
+            nodes.push(
+              h(
+                isOrdered ? 'ol' : 'ul',
+                { key: nextKey('list'), className: 'dsa-md-list' },
+                items.map((item, itemIndex) =>
+                  h(
+                    'li',
+                    { key: `${nextKey('li')}-${itemIndex}` },
+                    renderInline(item, nextKey('lii'))
+                  )
+                )
+              )
+            )
+            continue
+          }
+
+          paragraph.push(line)
+        }
+        flush()
+      }
+      return nodes
     }
 
     // ── 小图标 ──────────────────────────────────────────────────────────────
@@ -969,7 +1097,20 @@ window.__ModuleLoader__.load({
       .dsa-answer { display: flex; gap: 8px; align-items: flex-start; }
       .dsa-answer-mark { flex: none; width: 20px; height: 20px; margin-top: 2px; display: grid; place-items: center; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
       .dsa-answer-body { min-width: 0; flex: 1; word-break: break-word; }
-      .dsa-plain { white-space: pre-wrap; }
+      .dsa-md { min-width: 0; }
+      .dsa-md p { margin: 0 0 8px; white-space: pre-wrap; }
+      .dsa-md p:last-child { margin-bottom: 0; }
+      .dsa-md h1, .dsa-md h2, .dsa-md h3, .dsa-md h4, .dsa-md h5, .dsa-md h6 { margin: 12px 0 6px; font-weight: 600; line-height: 1.4; }
+      .dsa-md h1 { font-size: 18px; }
+      .dsa-md h2 { font-size: 16px; }
+      .dsa-md h3 { font-size: 15px; }
+      .dsa-md h4, .dsa-md h5, .dsa-md h6 { font-size: 14px; }
+      .dsa-md ul, .dsa-md ol { margin: 4px 0 8px; padding-left: 20px; }
+      .dsa-md li { margin: 2px 0; white-space: pre-wrap; }
+      .dsa-md blockquote { margin: 6px 0; padding: 2px 0 2px 10px; border-left: 2px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); white-space: pre-wrap; }
+      .dsa-md a { color: var(--dsw-alias-brand-primary); text-decoration: underline; }
+      .dsa-md strong { font-weight: 600; }
+      .dsa-md hr { border: 0; border-top: 1px solid var(--dsw-alias-border-l1); margin: 10px 0; }
       .dsa-code { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); overflow-x: auto; font-size: 12px; line-height: 1.5; }
       .dsa-code code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
       .dsa-inline-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 1px 4px; border-radius: 4px; background: var(--dsw-alias-bg-layer-2); }
@@ -1654,7 +1795,7 @@ window.__ModuleLoader__.load({
                       'div',
                       { className: 'dsa-answer-body' },
                       item.text
-                        ? renderText(item.text)
+                        ? h('div', { className: 'dsa-md' }, renderMarkdown(item.text))
                         : item.pending
                           ? h('span', { className: 'dsa-dots' }, h('i'), h('i'), h('i'))
                           : item.stopped

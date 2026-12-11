@@ -34,6 +34,8 @@ const MAX_BODY_BYTES = 256 * 1024
 
 /** 主对话上下文最多带多少字符（按 message 粗算，超出就留最近的消息）。 */
 const MAX_CONTEXT_CHARS = 120_000
+/** 起名只带最近一小段主对话，避免每个任务都烧掉整段上下文。 */
+const NAMING_CONTEXT_CHARS = 12_000
 
 /** 单条工具结果 / 普通文本的截断长度。 */
 const TOOL_TEXT_LIMIT = 2_500
@@ -852,6 +854,7 @@ async function handleJobTitle(ctx, req, res) {
   const system = [
     '你是一个命名助手，只负责给后台任务起简短标题。',
     DEPTH_PROMPTS.quick,
+    '结合主对话上下文理解这个任务在做什么，但不要复述上下文。',
     '只输出 2-6 个汉字的标题，不要引号、不要解释、不要标点、不要换行。'
   ].join('\n')
 
@@ -864,8 +867,36 @@ async function handleJobTitle(ctx, req, res) {
       provider: route.provider,
       model: route.model,
       system,
-      messages: [{ role: 'user', content: [{ type: 'text', text: `命令：\n${command}` }] }],
-      maxTokens: 96,
+      messages: [{
+        role: 'user',
+        content: [{
+          type: 'text',
+          text: (() => {
+            let transcript = ''
+            if (session) {
+              try {
+                const lines = []
+                for (const message of buildContext(session, NAMING_CONTEXT_CHARS)) {
+                  const text = (message.content ?? [])
+                    .filter((block) => block.type === 'text')
+                    .map((block) => block.text)
+                    .join('\n')
+                  if (!text) continue
+                  const role = message.role === 'user' ? '用户' : message.role === 'assistant' ? '助手' : '工具'
+                  lines.push(`【${role}】${text}`)
+                }
+                transcript = lines.join('\n\n').slice(-NAMING_CONTEXT_CHARS)
+              } catch {
+                transcript = ''
+              }
+            }
+            return transcript
+              ? `主对话上下文：\n${transcript}\n\n后台任务命令：\n${command}\n\n请结合上下文，只输出一个 2-6 个汉字的标题。`
+              : `后台任务命令：\n${command}\n\n只输出一个 2-6 个汉字的标题。`
+          })()
+        }]
+      }],
+      maxTokens: 150,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       signal: controller.signal,
       ...(session ? { sessionId: session.id } : {}),

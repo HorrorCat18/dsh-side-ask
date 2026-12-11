@@ -1722,7 +1722,11 @@ window.__ModuleLoader__.load({
       }
       if (total === 0) {
         const clock = source.match(/\b(\d{1,2}):(\d{2})(?::(\d{2}))?\b/)
-        if (clock) total = ((Number(clock[1]) * 60 + Number(clock[2])) * 60 + Number(clock[3] ?? 0)) * 1000
+        if (clock) {
+          total = clock[3] === undefined
+            ? (Number(clock[1]) * 60 + Number(clock[2])) * 1000
+            : (Number(clock[1]) * 3600 + Number(clock[2]) * 60 + Number(clock[3])) * 1000
+        }
       }
       return total
     }
@@ -1781,6 +1785,12 @@ window.__ModuleLoader__.load({
       .dsa-jobs-list { flex: 1; min-height: 0; overflow-y: auto; padding: 10px 12px 18px; display: flex; flex-direction: column; gap: 10px; }
       .dsa-jobs-list::-webkit-scrollbar { width: 8px; }
       .dsa-jobs-list::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l1); border-radius: 999px; }
+      .dsa-jobs .dsa-count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .dsa-jobs .dsa-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 28px 18px; text-align: center; }
+      .dsa-jobs .dsa-empty-icon { color: var(--dsw-alias-brand-primary); opacity: .9; }
+      .dsa-jobs .dsa-empty-title { font-size: 14px; font-weight: 600; }
+      .dsa-jobs .dsa-icon-btn { display: grid; place-items: center; width: 26px; height: 26px; border: none; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; }
+      .dsa-jobs .dsa-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-job-card { border: 1px solid var(--dsw-alias-border-l1); border-radius: 12px; padding: 10px 12px; background: var(--dsw-alias-bg-layer-1); }
       .dsa-job-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
       .dsa-job-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; }

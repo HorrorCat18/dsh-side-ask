@@ -180,6 +180,8 @@ window.__ModuleLoader__.load({
       'jobs.empty': '当前对话没有后台任务',
       'jobs.refresh': '刷新',
       'jobs.rename': '重新起名',
+      'jobs.collapse': '收起后台任务',
+      'jobs.expand': '展开后台任务',
       'jobs.logs': '日志',
       'jobs.hideLogs': '收起日志',
       'jobs.quote': '侧边提问',
@@ -291,6 +293,8 @@ window.__ModuleLoader__.load({
       'jobs.empty': 'No background jobs in this conversation',
       'jobs.refresh': 'Refresh',
       'jobs.rename': 'Rename all',
+      'jobs.collapse': 'Collapse jobs',
+      'jobs.expand': 'Expand jobs',
       'jobs.logs': 'Logs',
       'jobs.hideLogs': 'Hide logs',
       'jobs.quote': 'Side ask',
@@ -1706,6 +1710,14 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function ChevronUpGlyph() {
+      return h(
+        'svg',
+        { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', { d: 'm4 10 4-4 4 4', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
+      )
+    }
+
     function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, quote, onRemoveQuote, activity, visible }) {
       const inputRef = React.useRef(null)
       const menuRef = React.useRef(null)
@@ -2327,6 +2339,11 @@ window.__ModuleLoader__.load({
       .dsa-split-handle { flex: none; height: 8px; display: flex; align-items: center; justify-content: center; cursor: row-resize; background: var(--dsw-alias-bg-base); touch-action: none; }
       .dsa-split-grip { width: 36px; height: 2px; border-radius: 999px; background: var(--dsw-alias-border-l2); }
       .dsa-split-handle:hover .dsa-split-grip, .dsa-split-handle:active .dsa-split-grip { background: var(--dsw-alias-brand-primary); }
+      .dsa-split-hidden { display: none; }
+      .dsa-jobs-collapsed { flex: none; display: flex; align-items: center; gap: 6px; width: 100%; height: 30px; padding: 0 12px; border: none; border-top: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-secondary); font-size: 11px; cursor: pointer; }
+      .dsa-jobs-collapsed:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-jobs-collapsed .dsa-count { margin-left: 0; }
+      .dsa-jobs-collapsed svg:last-child { margin-left: auto; }
     `
 
     const JOBS_CSS = `
@@ -2380,7 +2397,7 @@ window.__ModuleLoader__.load({
       .dsa-job-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
     `
 
-    function JobsTab({ sessionId, t, useTabInfo, openSideAsk }) {
+    function JobsTab({ sessionId, t, useTabInfo, openSideAsk, onCountChange, onCollapse }) {
       const info = useTabInfo()
       const visible = info?.tab?.visible ?? true
       const [jobs, setJobs] = React.useState([])
@@ -2415,13 +2432,14 @@ window.__ModuleLoader__.load({
           if (!response.ok || !data?.ok) throw new Error(data?.error || '加载失败')
           const list = Array.isArray(data.jobs) ? data.jobs : []
           setJobs(list)
+          onCountChange?.(list.length)
           setError(null)
           return list
         } catch (err) {
           setError(String(err?.message ?? err))
           return []
         }
-      }, [sessionId])
+      }, [sessionId, onCountChange])
 
       const refreshOutput = React.useCallback(async (jobId) => {
         try {
@@ -2823,7 +2841,20 @@ window.__ModuleLoader__.load({
               onClick: () => { void refreshJobs() }
             },
             '↻'
-          )
+          ),
+          onCollapse
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsa-icon-btn',
+                  title: t('jobs.collapse'),
+                  'aria-label': t('jobs.collapse'),
+                  onClick: onCollapse
+                },
+                h(ChevronDownGlyph)
+              )
+            : null
         ),
         error ? h('div', { className: 'dsa-job-alert', style: { margin: '8px 12px 0' } }, error) : null,
         h('div', { className: 'dsa-jobs-list' }, list),
@@ -2867,6 +2898,19 @@ window.__ModuleLoader__.load({
       const splitRef = React.useRef(null)
       const ratioRef = React.useRef(ratio)
       const draggingRef = React.useRef(false)
+      const [jobCount, setJobCount] = React.useState(null)
+      const [userCollapsed, setUserCollapsed] = React.useState(false)
+      const [manualExpanded, setManualExpanded] = React.useState(false)
+      const collapsed = !manualExpanded && (jobCount === null || jobCount === 0 || userCollapsed)
+      const expandJobs = () => {
+        setManualExpanded(true)
+        setUserCollapsed(false)
+        setRatio(50)
+      }
+      const collapseJobs = () => {
+        setManualExpanded(false)
+        setUserCollapsed(true)
+      }
 
       React.useEffect(() => {
         ratioRef.current = ratio
@@ -2923,26 +2967,57 @@ window.__ModuleLoader__.load({
         'div',
         { className: 'dsa-split', ref: splitRef },
         h('style', null, SPLIT_CSS),
-        h('div', { className: 'dsa-split-top', style: { height: `${ratio}%` } }, content),
         h(
           'div',
           {
-            className: 'dsa-split-handle',
-            role: 'separator',
-            'aria-orientation': 'horizontal',
-            'aria-valuenow': Math.round(ratio),
-            onPointerDown: onHandleDown,
-            onPointerMove: onHandleMove,
-            onPointerUp: onHandleUp,
-            onPointerCancel: onHandleUp
+            className: 'dsa-split-top',
+            style: collapsed ? { flex: 1 } : { height: `${ratio}%` }
           },
-          h('span', { className: 'dsa-split-grip' })
+          content
         ),
+        collapsed
+          ? null
+          : h(
+              'div',
+              {
+                className: 'dsa-split-handle',
+                role: 'separator',
+                'aria-orientation': 'horizontal',
+                'aria-valuenow': Math.round(ratio),
+                onPointerDown: onHandleDown,
+                onPointerMove: onHandleMove,
+                onPointerUp: onHandleUp,
+                onPointerCancel: onHandleUp
+              },
+              h('span', { className: 'dsa-split-grip' })
+            ),
         h(
           'div',
-          { className: 'dsa-split-bottom' },
-          h(JobsTab, { sessionId, t, useTabInfo, openSideAsk })
-        )
+          { className: collapsed ? 'dsa-split-bottom dsa-split-hidden' : 'dsa-split-bottom' },
+          h(JobsTab, {
+            sessionId,
+            t,
+            useTabInfo,
+            openSideAsk,
+            onCountChange: setJobCount,
+            onCollapse: collapseJobs
+          })
+        ),
+        collapsed
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsa-jobs-collapsed',
+                title: t('jobs.expand'),
+                onClick: expandJobs
+              },
+              h(JobsGlyph, { size: 13 }),
+              h('span', null, t('jobs.title')),
+              jobCount ? h('span', { className: 'dsa-count' }, jobCount) : null,
+              h(ChevronUpGlyph)
+            )
+          : null
       )
     }
 

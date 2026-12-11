@@ -2669,16 +2669,7 @@ window.__ModuleLoader__.load({
               id: JOBS_TAB_ID,
               kind: JOBS_KIND,
               keepMounted: true,
-              title: () => t('jobs.title'),
-              guide: [
-                {
-                  id: 'jobs',
-                  order: 41,
-                  title: () => t('jobs.title'),
-                  description: () => t('jobs.desc'),
-                  icon: JobsGlyph
-                }
-              ]
+              title: () => t('jobs.title')
             }),
           'dsh-side-ask: 后台任务页签类型'
         )

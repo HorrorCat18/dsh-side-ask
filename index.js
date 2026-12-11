@@ -28,6 +28,7 @@ const JOBS_PATH = '/dsh-side-ask/rpc/jobs'
 const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
 const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
 const JOB_TITLE_PATH = '/dsh-side-ask/rpc/job-title'
+const JOB_CLEAR_PATH = '/dsh-side-ask/rpc/job-clear'
 
 /** 请求体上限。 */
 const MAX_BODY_BYTES = 256 * 1024
@@ -933,6 +934,50 @@ async function handleJobTitle(ctx, req, res) {
   }
 }
 
+/** 清空当前 Session 已结束的后台任务（完成/停止/失败），运行中的不动。 */
+async function handleJobClear(ctx, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, {
+      ok: false,
+      error: String(error?.message ?? error)
+    })
+    return
+  }
+  const sessionId = String(body?.sessionId ?? '')
+  if (!sessionId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId' })
+    return
+  }
+  const jobs = ctx.get('jobs')
+  if (!jobs) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 jobs 服务' })
+    return
+  }
+  let removed = 0
+  try {
+    for (const job of jobs.list(sessionId)) {
+      if (job.status === 'running' || job.status === 'stopping') continue
+      try {
+        jobs.remove(job.id, sessionId)
+        removed += 1
+      } catch {
+        /* 单个任务删不掉不影响其它 */
+      }
+    }
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+    return
+  }
+  sendJson(res, 200, { ok: true, removed })
+}
+
 // ── 请求处理 ──────────────────────────────────────────────────────────────
 
 /**
@@ -1299,6 +1344,11 @@ export function apply(ctx) {
           path: JOB_TITLE_PATH,
           handler: (req, res) => handleJobTitle(scoped, req, res)
         })
+        const disposeJobClear = scoped.webServer.register({
+          kind: 'exact',
+          path: JOB_CLEAR_PATH,
+          handler: (req, res) => handleJobClear(scoped, req, res)
+        })
         return () => {
           disposeInfo()
           disposeAsk()
@@ -1308,6 +1358,7 @@ export function apply(ctx) {
           disposeJobOutput()
           disposeJobStop()
           disposeJobTitle()
+          disposeJobClear()
         }
       },
       'dsh-side-ask: 侧问接口'

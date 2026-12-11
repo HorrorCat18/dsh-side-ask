@@ -39,6 +39,7 @@ window.__ModuleLoader__.load({
     const SPLIT_STORAGE = 'dsh.side-ask.split-ratio.v1'
     const JOB_TITLES_KEY = 'dsh.side-ask.job-titles.v1'
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
+    const ROUTE_JOB_CLEAR = '/dsh-side-ask/rpc/job-clear'
     const LIMITS_KEY = 'dsh.side-ask.limits.v1'
     const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 2, titleMaxChars: 6, roundMaxTokens: 8192 }
 
@@ -180,6 +181,7 @@ window.__ModuleLoader__.load({
       'jobs.empty': '当前对话没有后台任务',
       'jobs.refresh': '刷新',
       'jobs.rename': '重新起名',
+      'jobs.clearDone': '清空已完成任务',
       'jobs.collapse': '收起后台任务',
       'jobs.expand': '展开后台任务',
       'jobs.logs': '日志',
@@ -293,6 +295,7 @@ window.__ModuleLoader__.load({
       'jobs.empty': 'No background jobs in this conversation',
       'jobs.refresh': 'Refresh',
       'jobs.rename': 'Rename all',
+      'jobs.clearDone': 'Clear finished jobs',
       'jobs.collapse': 'Collapse jobs',
       'jobs.expand': 'Expand jobs',
       'jobs.logs': 'Logs',
@@ -2359,7 +2362,8 @@ window.__ModuleLoader__.load({
       .dsa-jobs .dsa-empty-icon { color: var(--dsw-alias-brand-primary); opacity: .9; }
       .dsa-jobs .dsa-empty-title { font-size: 14px; font-weight: 600; }
       .dsa-jobs .dsa-icon-btn { display: grid; place-items: center; width: 26px; height: 26px; border: none; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; }
-      .dsa-jobs .dsa-icon-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-jobs .dsa-icon-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-jobs .dsa-icon-btn:disabled { opacity: .35; cursor: default; }
       .dsa-jobs-rename { flex: none; border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 11px; cursor: pointer; padding: 3px 6px; border-radius: 6px; }
       .dsa-jobs-rename:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-jobs-rename:disabled { opacity: .4; cursor: default; }
@@ -2613,6 +2617,26 @@ window.__ModuleLoader__.load({
         void pumpTitles()
       }
 
+      const settledJobs = jobs.filter((job) => job.status !== 'running' && job.status !== 'stopping')
+      const clearDone = async () => {
+        if (settledJobs.length === 0) return
+        try {
+          const response = await fetch(ROUTE_JOB_CLEAR, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ sessionId })
+          })
+          const data = await response.json()
+          if (!response.ok || !data?.ok) throw new Error(data?.error || '清空失败')
+          for (const job of settledJobs) jobTitles.delete(job.id)
+          saveJobTitles()
+          bumpTitles()
+          await refreshJobs()
+        } catch (error) {
+          setError(String(error?.message ?? error))
+        }
+      }
+
       const sorted = jobs.slice().sort((a, b) => {
         const liveA = a.status === 'running' || a.status === 'stopping' ? 0 : 1
         const liveB = b.status === 'running' || b.status === 'stopping' ? 0 : 1
@@ -2820,6 +2844,18 @@ window.__ModuleLoader__.load({
           h('span', { className: 'dsa-head-title' }, t('jobs.title')),
           h('span', { className: 'dsa-count' }, jobs.length),
           h('span', { className: 'dsa-head-spacer' }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsa-icon-btn',
+              title: t('jobs.clearDone'),
+              'aria-label': t('jobs.clearDone'),
+              disabled: settledJobs.length === 0,
+              onClick: () => { void clearDone() }
+            },
+            h(TrashGlyph)
+          ),
           h(
             'button',
             {

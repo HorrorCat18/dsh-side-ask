@@ -803,7 +803,7 @@ function cleanJobTitle(text, maxChars = 24) {
     .slice(0, maxChars)
 }
 
-/** 让模型用“快速”模式给一个后台任务起 2-6 个字的标题。 */
+/** 让模型用“快速”模式给一个后台任务起默认 6-10 个字的标题。 */
 async function handleJobTitle(ctx, req, res) {
   if (req.method !== 'POST') {
     sendJson(res, 405, { ok: false, error: '只接受 POST' })
@@ -821,8 +821,8 @@ async function handleJobTitle(ctx, req, res) {
   }
   const command = String(body?.command ?? '').trim().slice(0, 600)
   const titleMaxTokens = clampInt(body?.maxTokens, 16, 2048, 150)
-  const titleMinChars = clampInt(body?.minChars, 1, 12, 2)
-  const titleMaxChars = Math.max(titleMinChars, clampInt(body?.maxChars, 1, 20, 6))
+  const titleMinChars = clampInt(body?.minChars, 1, 12, 6)
+  const titleMaxChars = Math.max(titleMinChars, clampInt(body?.maxChars, 1, 20, 10))
   if (!command) {
     sendJson(res, 400, { ok: false, error: '缺少 command' })
     return
@@ -901,8 +901,8 @@ async function handleJobTitle(ctx, req, res) {
               }
             }
             return transcript
-              ? `主对话上下文：\n${transcript}\n\n后台任务命令：\n${command}\n\n请结合上下文，只输出一个 2-6 个汉字的标题。`
-              : `后台任务命令：\n${command}\n\n只输出一个 2-6 个汉字的标题。`
+              ? `主对话上下文：\n${transcript}\n\n后台任务命令：\n${command}\n\n请结合上下文，只输出一个 ${titleMinChars}-${titleMaxChars} 个汉字的标题。`
+              : `后台任务命令：\n${command}\n\n只输出一个 ${titleMinChars}-${titleMaxChars} 个汉字的标题。`
           })()
         }]
       }],

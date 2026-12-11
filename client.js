@@ -41,7 +41,7 @@ window.__ModuleLoader__.load({
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
     const ROUTE_JOB_CLEAR = '/dsh-side-ask/rpc/job-clear'
     const LIMITS_KEY = 'dsh.side-ask.limits.v1'
-    const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 2, titleMaxChars: 6, roundMaxTokens: 8192 }
+    const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 6, titleMaxChars: 10, roundMaxTokens: 8192 }
 
     function clampTokenLimit(value, min, max, fallback) {
       const number = Math.floor(Number(value))

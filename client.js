@@ -39,6 +39,32 @@ window.__ModuleLoader__.load({
     const SPLIT_STORAGE = 'dsh.side-ask.split-ratio.v1'
     const JOB_TITLES_KEY = 'dsh.side-ask.job-titles.v1'
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
+    const LIMITS_KEY = 'dsh.side-ask.limits.v1'
+    const DEFAULT_LIMITS = { titleMaxTokens: 150, roundMaxTokens: 8192 }
+
+    function clampTokenLimit(value, min, max, fallback) {
+      const number = Math.floor(Number(value))
+      return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback
+    }
+
+    const requestLimits = { ...DEFAULT_LIMITS }
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(LIMITS_KEY) ?? 'null')
+      requestLimits.titleMaxTokens = clampTokenLimit(raw?.titleMaxTokens, 16, 2048, DEFAULT_LIMITS.titleMaxTokens)
+      requestLimits.roundMaxTokens = clampTokenLimit(raw?.roundMaxTokens, 256, 65536, DEFAULT_LIMITS.roundMaxTokens)
+    } catch {
+      /* 坏数据用默认 */
+    }
+
+    function saveRequestLimits(next) {
+      requestLimits.titleMaxTokens = clampTokenLimit(next?.titleMaxTokens, 16, 2048, DEFAULT_LIMITS.titleMaxTokens)
+      requestLimits.roundMaxTokens = clampTokenLimit(next?.roundMaxTokens, 256, 65536, DEFAULT_LIMITS.roundMaxTokens)
+      try {
+        window.localStorage.setItem(LIMITS_KEY, JSON.stringify(requestLimits))
+      } catch {
+        /* 存不下只影响下次启动 */
+      }
+    }
 
     /** 后台任务的人话标题（jobId → title），跨会话共用，最多保留 300 条。 */
     const jobTitles = new Map()
@@ -82,6 +108,14 @@ window.__ModuleLoader__.load({
       'guide.description': '就当前主对话追问，回答继承上下文但不写回主对话。',
       'history.title': '侧边提问',
       'history.new': '新提问',
+      'settings.title': '设置',
+      'settings.titleLimit': '后台任务起名输出上限',
+      'settings.roundLimit': '工具轮次每轮输出上限',
+      'settings.default': '默认 {value}',
+      'settings.hint': '单位 tokens；保存后对之后的请求生效。',
+      'settings.reset': '恢复默认',
+      'settings.cancel': '取消',
+      'settings.save': '保存',
       'history.empty.title': '还没有侧边提问',
       'history.empty.body': '点「新提问」，就当前主对话问一个问题。回答会读取主对话的上下文。',
       'history.empty.action': '新提问',
@@ -181,6 +215,14 @@ window.__ModuleLoader__.load({
       'guide.description': 'Ask a follow-up about this conversation without writing into it.',
       'history.title': 'Side ask',
       'history.new': 'New question',
+      'settings.title': 'Settings',
+      'settings.titleLimit': 'Job title output limit',
+      'settings.roundLimit': 'Tool round output limit',
+      'settings.default': 'Default {value}',
+      'settings.hint': 'Tokens; applies to future requests.',
+      'settings.reset': 'Reset defaults',
+      'settings.cancel': 'Cancel',
+      'settings.save': 'Save',
       'history.empty.title': 'No side questions yet',
       'history.empty.body': 'Choose “New question” and ask something about this conversation. Answers read its context.',
       'history.empty.action': 'New question',
@@ -736,7 +778,8 @@ window.__ModuleLoader__.load({
             provider: state.prefs.provider,
             model: state.prefs.model,
             reasoningEffort: state.prefs.reasoningEffort,
-            depth: state.prefs.depth
+            depth: state.prefs.depth,
+            roundMaxTokens: requestLimits.roundMaxTokens
           }),
           signal: controller.signal
         })
@@ -1101,7 +1144,20 @@ window.__ModuleLoader__.load({
     // ── 样式 ────────────────────────────────────────────────────────────────
 
     const CSS = `
-      .dsa-root { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.6; }
+      .dsa-root { position: relative; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.6; }
+      .dsa-settings-backdrop { position: absolute; inset: 0; z-index: 30; display: grid; place-items: center; padding: 16px; background: rgb(0 0 0 / 35%); }
+      .dsa-settings-dialog { width: min(100%, 380px); max-height: 100%; overflow: auto; border-radius: 12px; background: var(--dsw-alias-bg-overlay); box-shadow: 0 12px 40px rgb(0 0 0 / 35%); padding: 14px; }
+      .dsa-settings-title { font-size: 14px; font-weight: 600; }
+      .dsa-settings-field { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; }
+      .dsa-settings-label { font-size: 12px; color: var(--dsw-alias-label-primary); }
+      .dsa-settings-input { box-sizing: border-box; width: 100%; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; outline: none; }
+      .dsa-settings-input:focus { border-color: var(--dsw-alias-brand-primary); }
+      .dsa-settings-hint { font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .dsa-settings-actions { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+      .dsa-settings-btn { border: 1px solid var(--dsw-alias-border-l1); background: transparent; color: var(--dsw-alias-label-secondary); border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+      .dsa-settings-btn:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-settings-btn-primary { border: none; background: var(--dsw-alias-button-info-fill); color: #fff; }
+      .dsa-settings-btn-primary:hover { background: var(--dsw-alias-button-info-hover); color: #fff; }
       .dsa-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
       .dsa-head-title { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
       .dsa-head-sub { font-size: 11px; color: var(--dsw-alias-label-secondary); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -1347,6 +1403,92 @@ window.__ModuleLoader__.load({
 
     function HistoryView({ t, state, onOpen, onNew, onDelete }) {
       const threads = state.threads.slice().sort((a, b) => b.updatedAt - a.updatedAt)
+      const [settingsOpen, setSettingsOpen] = React.useState(false)
+      const [titleLimit, setTitleLimit] = React.useState(String(requestLimits.titleMaxTokens))
+      const [roundLimit, setRoundLimit] = React.useState(String(requestLimits.roundMaxTokens))
+
+      const openSettings = () => {
+        setTitleLimit(String(requestLimits.titleMaxTokens))
+        setRoundLimit(String(requestLimits.roundMaxTokens))
+        setSettingsOpen(true)
+      }
+      const saveSettings = () => {
+        saveRequestLimits({
+          titleMaxTokens: Number(titleLimit),
+          roundMaxTokens: Number(roundLimit)
+        })
+        setSettingsOpen(false)
+      }
+      const resetSettings = () => {
+        setTitleLimit(String(DEFAULT_LIMITS.titleMaxTokens))
+        setRoundLimit(String(DEFAULT_LIMITS.roundMaxTokens))
+      }
+
+      const settingsDialog = settingsOpen
+        ? h(
+            'div',
+            {
+              className: 'dsa-settings-backdrop',
+              onClick: () => setSettingsOpen(false)
+            },
+            h(
+              'div',
+              { className: 'dsa-settings-dialog', onClick: (event) => event.stopPropagation() },
+              h('div', { className: 'dsa-settings-title' }, t('settings.title')),
+              h(
+                'label',
+                { className: 'dsa-settings-field' },
+                h('span', { className: 'dsa-settings-label' }, t('settings.titleLimit')),
+                h('input', {
+                  className: 'dsa-settings-input',
+                  type: 'number',
+                  min: 16,
+                  max: 2048,
+                  step: 1,
+                  value: titleLimit,
+                  onChange: (event) => setTitleLimit(event.target.value)
+                }),
+                h('span', { className: 'dsa-settings-hint' }, t('settings.default', { value: DEFAULT_LIMITS.titleMaxTokens }))
+              ),
+              h(
+                'label',
+                { className: 'dsa-settings-field' },
+                h('span', { className: 'dsa-settings-label' }, t('settings.roundLimit')),
+                h('input', {
+                  className: 'dsa-settings-input',
+                  type: 'number',
+                  min: 256,
+                  max: 65536,
+                  step: 1,
+                  value: roundLimit,
+                  onChange: (event) => setRoundLimit(event.target.value)
+                }),
+                h('span', { className: 'dsa-settings-hint' }, t('settings.default', { value: DEFAULT_LIMITS.roundMaxTokens }))
+              ),
+              h('div', { className: 'dsa-settings-hint' }, t('settings.hint')),
+              h(
+                'div',
+                { className: 'dsa-settings-actions' },
+                h(
+                  'button',
+                  { type: 'button', className: 'dsa-settings-btn', onClick: resetSettings },
+                  t('settings.reset')
+                ),
+                h('span', { className: 'dsa-head-spacer' }),
+                h(
+                  'button',
+                  { type: 'button', className: 'dsa-settings-btn', onClick: () => setSettingsOpen(false) },
+                  t('settings.cancel')
+                ),
+                h(
+                  'button',
+                  { type: 'button', className: 'dsa-settings-btn dsa-settings-btn-primary', onClick: saveSettings },
+                  t('settings.save')
+                )
+              )
+            )
+          )
+        : null
 
       const head = h(
         'div',
@@ -1359,6 +1501,17 @@ window.__ModuleLoader__.load({
           { type: 'button', className: 'dsa-new', onClick: onNew },
           h(PlusGlyph, { size: 12 }),
           t('history.new')
+        ),
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsa-icon-btn',
+            title: t('settings.title'),
+            'aria-label': t('settings.title'),
+            onClick: openSettings
+          },
+          h(GearGlyph)
         )
       )
 
@@ -1368,6 +1521,7 @@ window.__ModuleLoader__.load({
           { className: 'dsa-root' },
           h('style', null, CSS),
           head,
+          settingsDialog,
           h(
             'div',
             { className: 'dsa-empty' },
@@ -1389,6 +1543,7 @@ window.__ModuleLoader__.load({
         { className: 'dsa-root' },
         h('style', null, CSS),
         head,
+        settingsDialog,
         h(
           'div',
           { className: 'dsa-list' },
@@ -1437,6 +1592,20 @@ window.__ModuleLoader__.load({
             )
           )
         )
+      )
+    }
+
+    function GearGlyph({ size = 14 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('circle', { cx: 8, cy: 8, r: 2.2, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', {
+          d: 'M8 1.6v1.5M8 12.9v1.5M1.6 8h1.5M12.9 8h1.5M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1',
+          stroke: 'currentColor',
+          strokeWidth: 1.2,
+          strokeLinecap: 'round'
+        })
       )
     }
 
@@ -2206,7 +2375,11 @@ window.__ModuleLoader__.load({
               const response = await fetch(ROUTE_JOB_TITLE, {
                 method: 'POST',
                 headers: { 'content-type': 'application/json' },
-                body: JSON.stringify({ sessionId, command: job.label })
+                body: JSON.stringify({
+                  sessionId,
+                  command: job.label,
+                  maxTokens: requestLimits.titleMaxTokens
+                })
               })
               const data = await response.json()
               const title = data?.ok && typeof data.title === 'string' ? data.title.trim() : ''

@@ -77,6 +77,12 @@ function sendJson(res, status, value) {
   res.end(body)
 }
 
+function clampInt(value, min, max, fallback) {
+  const number = Math.floor(Number(value))
+  if (!Number.isFinite(number)) return fallback
+  return Math.min(max, Math.max(min, number))
+}
+
 function badRequest(message) {
   const error = new Error(message)
   error.statusCode = 400
@@ -813,6 +819,7 @@ async function handleJobTitle(ctx, req, res) {
     return
   }
   const command = String(body?.command ?? '').trim().slice(0, 600)
+  const titleMaxTokens = clampInt(body?.maxTokens, 16, 2048, 150)
   if (!command) {
     sendJson(res, 400, { ok: false, error: '缺少 command' })
     return
@@ -896,7 +903,7 @@ async function handleJobTitle(ctx, req, res) {
           })()
         }]
       }],
-      maxTokens: 150,
+      maxTokens: titleMaxTokens,
       ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
       signal: controller.signal,
       ...(session ? { sessionId: session.id } : {}),
@@ -1027,6 +1034,7 @@ async function handleAsk(ctx, req, res) {
     ? body.reasoningEffort
     : undefined
   const depth = body?.depth === 'quick' || body?.depth === 'careful' ? body.depth : 'normal'
+  const roundMaxTokens = clampInt(body?.roundMaxTokens, 256, 65536, ANSWER_MAX_TOKENS)
   const systemPrompt = `${SYSTEM_PROMPT}${DEPTH_PROMPTS[depth] ? `\n\n${DEPTH_PROMPTS[depth]}` : ''}`
 
   let context
@@ -1092,7 +1100,7 @@ async function handleAsk(ctx, req, res) {
         system: systemPrompt,
         messages,
         ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
-        maxTokens: ANSWER_MAX_TOKENS,
+        maxTokens: roundMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,
@@ -1193,7 +1201,7 @@ async function handleAsk(ctx, req, res) {
         model: route.model,
         system: `${systemPrompt}\n这次请直接用文字回答用户，不要再调用任何工具。`,
         messages: finalMessages,
-        maxTokens: ANSWER_MAX_TOKENS,
+        maxTokens: roundMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,

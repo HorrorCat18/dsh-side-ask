@@ -27,6 +27,7 @@ const MODEL_INFO_PATH = '/dsh-side-ask/rpc/model'
 const JOBS_PATH = '/dsh-side-ask/rpc/jobs'
 const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
 const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
+const JOB_TITLE_PATH = '/dsh-side-ask/rpc/job-title'
 
 /** 请求体上限。 */
 const MAX_BODY_BYTES = 256 * 1024
@@ -54,6 +55,13 @@ const SYSTEM_PROMPT = [
   '3. 侧问不会写入主对话，所以不要尝试「确认」「继续执行」这类会改变状态的动作。',
   '4. 默认使用用户提问所用的语言作答。'
 ].join('\n')
+
+/** 侧边提问的“思考程度”：只改系统提示，不动模型的 reasoningEffort。 */
+const DEPTH_PROMPTS = {
+  quick: '【思考程度：快速】请尽快给出直接答案；不要展开推理过程，不要自我复核；能一句话说清就不要写两段。',
+  normal: '',
+  careful: '【思考程度：谨慎】回答前请在内部多次检查：1) 主对话上下文里的关键事实是否引用正确；2) 你的推理链是否有跳步或矛盾；3) 结论是否直接回答了用户的问题。检查过程不要输出，只给最终答案。'
+}
 
 // ── HTTP 小工具 ────────────────────────────────────────────────────────────
 
@@ -771,6 +779,120 @@ async function handleJobStop(ctx, req, res) {
   sendJson(res, 200, { ok: true, result, notified, notify })
 }
 
+// ── 后台任务标题 ──────────────────────────────────────────────────────────
+
+function cleanJobTitle(text) {
+  const first = String(text ?? '')
+    .trim()
+    .split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0) ?? ''
+  return first
+    .replace(/^[\s"'“”‘’`*#\-]+/u, '')
+    .replace(/[\s"'“”‘’`*。.!！,，;；:：\-]+$/u, '')
+    .replace(/\s+/g, ' ')
+    .slice(0, 24)
+}
+
+/** 让模型用“快速”模式给一个后台任务起 2-6 个字的标题。 */
+async function handleJobTitle(ctx, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, {
+      ok: false,
+      error: String(error?.message ?? error)
+    })
+    return
+  }
+  const command = String(body?.command ?? '').trim().slice(0, 600)
+  if (!command) {
+    sendJson(res, 400, { ok: false, error: '缺少 command' })
+    return
+  }
+  const llm = ctx.get('llm')
+  if (!llm) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 llm 服务' })
+    return
+  }
+
+  const sessionId = String(body?.sessionId ?? '')
+  const session = sessionId ? ctx.get('sessions')?.get(sessionId) : undefined
+  let route = session ? resolveRoute(ctx, session) : undefined
+  if (!route) {
+    try {
+      const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+      if (selection?.provider && selection?.model) {
+        route = { provider: selection.provider, model: selection.model }
+      }
+    } catch {
+      route = undefined
+    }
+  }
+  if (!route) {
+    sendJson(res, 409, { ok: false, error: '无法确定模型' })
+    return
+  }
+
+  let reasoningEffort
+  try {
+    const info = await llm.resolveModelInfo(route.provider, route.model)
+    if (info?.reasoning?.efforts?.some((effort) => effort.id === 'off')) {
+      reasoningEffort = 'off'
+    }
+  } catch {
+    reasoningEffort = undefined
+  }
+
+  const system = [
+    '你是一个命名助手，只负责给后台任务起简短标题。',
+    DEPTH_PROMPTS.quick,
+    '只输出 2-6 个汉字的标题，不要引号、不要解释、不要标点、不要换行。'
+  ].join('\n')
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 20_000)
+  req.on('close', () => controller.abort())
+  let text = ''
+  try {
+    for await (const chunk of llm.stream({
+      provider: route.provider,
+      model: route.model,
+      system,
+      messages: [{ role: 'user', content: [{ type: 'text', text: `命令：\n${command}` }] }],
+      maxTokens: 96,
+      ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      signal: controller.signal,
+      ...(session ? { sessionId: session.id } : {}),
+      purpose: 'job-title'
+    })) {
+      if (chunk.type === 'text-delta') {
+        text += chunk.text
+      } else if (chunk.type === 'finish') {
+        const kind = chunk.reason?.kind
+        if (kind === 'error' || kind === 'aborted') {
+          throw new Error(chunk.reason?.failure?.message || '模型调用失败')
+        }
+      }
+    }
+    const title = cleanJobTitle(text)
+    if (!title) {
+      sendJson(res, 502, { ok: false, error: '模型没有给出标题', raw: String(text).slice(0, 200) })
+      return
+    }
+    sendJson(res, 200, { ok: true, title })
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 // ── 请求处理 ──────────────────────────────────────────────────────────────
 
 /**
@@ -873,6 +995,8 @@ async function handleAsk(ctx, req, res) {
     && body.reasoningEffort !== '' && body.reasoningEffort !== 'default'
     ? body.reasoningEffort
     : undefined
+  const depth = body?.depth === 'quick' || body?.depth === 'careful' ? body.depth : 'normal'
+  const systemPrompt = `${SYSTEM_PROMPT}${DEPTH_PROMPTS[depth] ? `\n\n${DEPTH_PROMPTS[depth]}` : ''}`
 
   let context
   let messages
@@ -903,6 +1027,7 @@ async function handleAsk(ctx, req, res) {
     provider: route.provider,
     model: route.model,
     reasoningEffort: reasoningEffort ?? null,
+    depth,
     inherited: context.length
   })
 
@@ -933,7 +1058,7 @@ async function handleAsk(ctx, req, res) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: SYSTEM_PROMPT,
+        system: systemPrompt,
         messages,
         ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
         maxTokens: ANSWER_MAX_TOKENS,
@@ -1035,7 +1160,7 @@ async function handleAsk(ctx, req, res) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: `${SYSTEM_PROMPT}\n这次请直接用文字回答用户，不要再调用任何工具。`,
+        system: `${systemPrompt}\n这次请直接用文字回答用户，不要再调用任何工具。`,
         messages: finalMessages,
         maxTokens: ANSWER_MAX_TOKENS,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -1128,6 +1253,11 @@ export function apply(ctx) {
           path: JOB_STOP_PATH,
           handler: (req, res) => handleJobStop(scoped, req, res)
         })
+        const disposeJobTitle = scoped.webServer.register({
+          kind: 'exact',
+          path: JOB_TITLE_PATH,
+          handler: (req, res) => handleJobTitle(scoped, req, res)
+        })
         return () => {
           disposeInfo()
           disposeAsk()
@@ -1136,6 +1266,7 @@ export function apply(ctx) {
           disposeJobs()
           disposeJobOutput()
           disposeJobStop()
+          disposeJobTitle()
         }
       },
       'dsh-side-ask: 侧问接口'

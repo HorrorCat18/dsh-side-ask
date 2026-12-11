@@ -37,6 +37,34 @@ window.__ModuleLoader__.load({
     const JOBS_KIND = 'sideask-jobs'
     const JOBS_POLL_MS = 1500
     const SPLIT_STORAGE = 'dsh.side-ask.split-ratio.v1'
+    const JOB_TITLES_KEY = 'dsh.side-ask.job-titles.v1'
+    const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
+
+    /** 后台任务的人话标题（jobId → title），跨会话共用，最多保留 300 条。 */
+    const jobTitles = new Map()
+    try {
+      const raw = JSON.parse(window.localStorage.getItem(JOB_TITLES_KEY) ?? 'null')
+      for (const [id, title] of Object.entries(raw ?? {})) {
+        if (typeof title === 'string' && title.trim()) jobTitles.set(id, title)
+      }
+    } catch {
+      /* 坏数据当空 */
+    }
+
+    function saveJobTitles() {
+      try {
+        const out = {}
+        let count = 0
+        for (const [id, title] of jobTitles) {
+          if (count >= 300) break
+          out[id] = title
+          count += 1
+        }
+        window.localStorage.setItem(JOB_TITLES_KEY, JSON.stringify(out))
+      } catch {
+        /* 存不下只影响下次显示 */
+      }
+    }
     /** 本地存储。 */
     const STORAGE_V2 = 'dsh.side-ask.threads.v2.'
     const STORAGE_V1 = 'dsh.side-ask.thread.v1.'
@@ -87,6 +115,13 @@ window.__ModuleLoader__.load({
       'status.stopped': '已停止',
       'msg.copy': '复制',
       'msg.copied': '已复制',
+      'depth.label': '思考程度',
+      'depth.quick': '快速',
+      'depth.normal': '正常',
+      'depth.careful': '谨慎',
+      'depth.quick.hint': '直接回答，适合起名/简单问题',
+      'depth.normal.hint': '不额外注入提示',
+      'depth.careful.hint': '多检查上下文与逻辑',
       'msg.usage': '用量 {total}',
       'msg.usage.title': '输入 {input} · 输出 {output}',
       'select.quote': '引用文本',
@@ -177,6 +212,13 @@ window.__ModuleLoader__.load({
       'status.stopped': 'Stopped',
       'msg.copy': 'Copy',
       'msg.copied': 'Copied',
+      'depth.label': 'Thinking depth',
+      'depth.quick': 'Quick',
+      'depth.normal': 'Normal',
+      'depth.careful': 'Careful',
+      'depth.quick.hint': 'Answer directly; good for naming and simple questions',
+      'depth.normal.hint': 'No extra prompt',
+      'depth.careful.hint': 'Re-check context and logic',
       'msg.usage': 'Usage {total}',
       'msg.usage.title': 'Input {input} · output {output}',
       'select.quote': 'Quote',
@@ -241,7 +283,7 @@ window.__ModuleLoader__.load({
         routeLoading: false,
         openIntent: null,
         pendingQuote: null,
-        prefs: { provider: null, model: null, reasoningEffort: null },
+        prefs: { provider: null, model: null, reasoningEffort: null, depth: 'normal' },
         catalog: null,
         catalogLoading: false,
         modelInfo: new Map(),
@@ -310,7 +352,8 @@ window.__ModuleLoader__.load({
           state.prefs = {
             provider: typeof prefs.provider === 'string' ? prefs.provider : null,
             model: typeof prefs.model === 'string' ? prefs.model : null,
-            reasoningEffort: typeof prefs.reasoningEffort === 'string' ? prefs.reasoningEffort : null
+            reasoningEffort: typeof prefs.reasoningEffort === 'string' ? prefs.reasoningEffort : null,
+            depth: prefs.depth === 'quick' || prefs.depth === 'careful' ? prefs.depth : 'normal'
           }
         }
       } catch {
@@ -533,7 +576,8 @@ window.__ModuleLoader__.load({
           JSON.stringify({
             provider: state.prefs.provider,
             model: state.prefs.model,
-            reasoningEffort: state.prefs.reasoningEffort
+            reasoningEffort: state.prefs.reasoningEffort,
+            depth: state.prefs.depth
           })
         )
       } catch {
@@ -597,6 +641,14 @@ window.__ModuleLoader__.load({
     function selectEffort(sessionId, effortEffort) {
       const state = sessionState(sessionId)
       state.prefs = { ...state.prefs, reasoningEffort: effortEffort || null }
+      persistPrefs(sessionId)
+      notify(sessionId)
+    }
+
+    function selectDepth(sessionId, depth) {
+      if (depth !== 'quick' && depth !== 'careful' && depth !== 'normal') return
+      const state = sessionState(sessionId)
+      state.prefs = { ...state.prefs, depth }
       persistPrefs(sessionId)
       notify(sessionId)
     }
@@ -679,7 +731,8 @@ window.__ModuleLoader__.load({
             history,
             provider: state.prefs.provider,
             model: state.prefs.model,
-            reasoningEffort: state.prefs.reasoningEffort
+            reasoningEffort: state.prefs.reasoningEffort,
+            depth: state.prefs.depth
           }),
           signal: controller.signal
         })
@@ -1139,6 +1192,8 @@ window.__ModuleLoader__.load({
       .dsa-send:disabled { opacity: .4; cursor: default; }
       .dsa-send.dsa-stop { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
       .dsa-send.dsa-stop:hover { background: var(--dsw-alias-border-l1); }
+      .dsa-depth-btn { flex: none; border: none; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); padding: 3px 7px; font-size: 11px; line-height: 16px; cursor: pointer; white-space: nowrap; }
+      .dsa-depth-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-model-btn { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 12px; cursor: pointer; padding: 4px 6px; border-radius: 7px; max-width: 190px; min-width: 0; }
       .dsa-model-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-menu { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: 340px; overflow-y: auto; padding: 6px; background: var(--dsw-alias-bg-overlay); border-radius: 12px; box-shadow: 0 8px 24px rgb(0 0 0 / 28%); z-index: 6; }
@@ -1403,6 +1458,7 @@ window.__ModuleLoader__.load({
       const inputRef = React.useRef(null)
       const menuRef = React.useRef(null)
       const modelBtnRef = React.useRef(null)
+      const depthBtnRef = React.useRef(null)
       const [menuOpen, setMenuOpen] = React.useState(false)
 
       const route = currentModelRoute(state)
@@ -1429,6 +1485,7 @@ window.__ModuleLoader__.load({
         if (!menuOpen) return undefined
         const onPointerDown = (event) => {
           if (modelBtnRef.current && modelBtnRef.current.contains(event.target)) return
+          if (depthBtnRef.current && depthBtnRef.current.contains(event.target)) return
           if (menuRef.current && !menuRef.current.contains(event.target)) setMenuOpen(false)
         }
         document.addEventListener('pointerdown', onPointerDown)
@@ -1547,6 +1604,27 @@ window.__ModuleLoader__.load({
         }
       }
 
+      menuItems.push(h('div', { key: 'sep-depth', className: 'dsa-menu-sep' }))
+      menuItems.push(h('div', { key: 'title-depth', className: 'dsa-menu-title' }, t('depth.label')))
+      for (const value of ['quick', 'normal', 'careful']) {
+        menuItems.push(
+          h(
+            'div',
+            {
+              key: `depth-${value}`,
+              className: 'dsa-menu-item',
+              onClick: () => {
+                selectDepth(sessionId, value)
+                setMenuOpen(false)
+              }
+            },
+            check(state.prefs.depth === value),
+            h('span', { className: 'dsa-menu-label' }, t(`depth.${value}`)),
+            h('span', { className: 'dsa-menu-hint' }, t(`depth.${value}.hint`))
+          )
+        )
+      }
+
       const menu = menuOpen
         ? h('div', { className: 'dsa-menu', ref: menuRef, role: 'menu' }, menuItems)
         : null
@@ -1602,6 +1680,17 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'dsa-row-right' },
+              h(
+                'button',
+                {
+                  ref: depthBtnRef,
+                  type: 'button',
+                  className: 'dsa-depth-btn',
+                  title: t('depth.label'),
+                  onClick: openMenu
+                },
+                t(`depth.${state.prefs.depth}`)
+              ),
               h(
                 'button',
                 {
@@ -2048,6 +2137,11 @@ window.__ModuleLoader__.load({
       const [stopError, setStopError] = React.useState(null)
       const expandedRef = React.useRef(expanded)
       const lastChangeRef = React.useRef(new Map())
+      const titleQueueRef = React.useRef([])
+      const queuedRef = React.useRef(new Set())
+      const attemptedRef = React.useRef(new Set())
+      const titleBusyRef = React.useRef(false)
+      const [, bumpTitles] = React.useReducer((value) => value + 1, 0)
 
       React.useEffect(() => {
         expandedRef.current = expanded
@@ -2090,12 +2184,51 @@ window.__ModuleLoader__.load({
         }
       }, [sessionId])
 
+      const pumpTitles = React.useCallback(async () => {
+        if (titleBusyRef.current) return
+        titleBusyRef.current = true
+        try {
+          while (titleQueueRef.current.length > 0) {
+            const job = titleQueueRef.current.shift()
+            if (!job || jobTitles.has(job.id) || attemptedRef.current.has(job.id)) continue
+            attemptedRef.current.add(job.id)
+            try {
+              const response = await fetch(ROUTE_JOB_TITLE, {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ sessionId, command: job.label })
+              })
+              const data = await response.json()
+              const title = data?.ok && typeof data.title === 'string' ? data.title.trim() : ''
+              if (title) {
+                jobTitles.set(job.id, title)
+                saveJobTitles()
+                bumpTitles()
+              }
+            } catch {
+              /* 起名失败就用命令当标题 */
+            }
+          }
+        } finally {
+          titleBusyRef.current = false
+        }
+      }, [sessionId])
+
       React.useEffect(() => {
         if (!visible) return undefined
         let disposed = false
         let timer
         const tick = async () => {
           const list = await refreshJobs()
+          let budget = 20
+          for (const job of list) {
+            if (budget <= 0) break
+            if (jobTitles.has(job.id) || attemptedRef.current.has(job.id) || queuedRef.current.has(job.id)) continue
+            queuedRef.current.add(job.id)
+            titleQueueRef.current.push(job)
+            budget -= 1
+          }
+          void pumpTitles()
           const ids = new Set(expandedRef.current)
           for (const job of list) {
             if (job.status === 'running' && looksLikeDownload(job)) ids.add(job.id)
@@ -2110,7 +2243,7 @@ window.__ModuleLoader__.load({
           clearTimeout(timer)
           clearInterval(clock)
         }
-      }, [visible, refreshJobs, refreshOutput])
+      }, [visible, refreshJobs, refreshOutput, pumpTitles])
 
       React.useEffect(() => {
         const at = Date.now()
@@ -2209,6 +2342,7 @@ window.__ModuleLoader__.load({
               ? Math.min(100, Math.max(0, ((now - Number(job.startedAt)) / timer.duration) * 100))
               : 0
 
+            const generatedTitle = jobTitles.get(job.id)
             return h(
               'div',
               { key: job.id, className: 'dsa-job-card' },
@@ -2216,7 +2350,14 @@ window.__ModuleLoader__.load({
                 'div',
                 { className: 'dsa-job-head' },
                 h('span', { className: 'dsa-job-dot', style: { background: jobStatusColor(job, stuck) } }),
-                h('span', { className: 'dsa-job-title', title: job.label }, firstLine(job.label, 90)),
+                h(
+                  'span',
+                  {
+                    className: 'dsa-job-title',
+                    title: generatedTitle ? `${generatedTitle} — ${job.label}` : job.label
+                  },
+                  generatedTitle || firstLine(job.label, 90)
+                ),
                 h('span', { className: 'dsa-job-status' }, jobStatusText(job, t))
               ),
               h('pre', { className: 'dsa-job-cmd', title: job.label }, job.label),

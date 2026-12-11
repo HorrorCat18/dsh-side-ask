@@ -80,6 +80,9 @@ window.__ModuleLoader__.load({
       'status.stopped': '已停止',
       'msg.copy': '复制',
       'msg.copied': '已复制',
+      'select.quote': '引用文本',
+      'select.ask': '侧边提问',
+      'select.question': '请解释这段内容：\n\n{quote}',
       'error.label': '侧边提问失败',
       'time.justNow': '刚刚',
       'time.minutesAgo': '{n} 分钟前',
@@ -128,6 +131,9 @@ window.__ModuleLoader__.load({
       'status.stopped': 'Stopped',
       'msg.copy': 'Copy',
       'msg.copied': 'Copied',
+      'select.quote': 'Quote',
+      'select.ask': 'Side ask',
+      'select.question': 'Explain this passage:\n\n{quote}',
       'error.label': 'Side ask failed',
       'time.justNow': 'just now',
       'time.minutesAgo': '{n} min ago',
@@ -148,6 +154,7 @@ window.__ModuleLoader__.load({
         view: 'history',
         route: null,
         routeLoading: false,
+        openIntent: null,
         prefs: { provider: null, model: null, reasoningEffort: null },
         catalog: null,
         catalogLoading: false,
@@ -322,6 +329,7 @@ window.__ModuleLoader__.load({
     function showHistory(sessionId) {
       const state = sessionState(sessionId)
       state.view = 'history'
+      state.openIntent = null
       notify(sessionId)
     }
 
@@ -355,12 +363,12 @@ window.__ModuleLoader__.load({
     }
 
     /** 新线程：先落标题，再发第一条问题。 */
-    function startThread(sessionId, question) {
+    function startThread(sessionId, question, title) {
       const state = sessionState(sessionId)
       const now = Date.now()
       const thread = {
         id: newThreadId(),
-        title: titleFrom(question) || question.slice(0, 42),
+        title: (title && title.trim()) || titleFrom(question) || question.slice(0, 42),
         createdAt: now,
         updatedAt: now,
         items: [],
@@ -1481,8 +1489,14 @@ window.__ModuleLoader__.load({
         void ensureRoute(sessionId)
       }, [sessionId])
 
-      // 每次真正挂载（关掉页签再打开、刷新后）都先回到历史列表。
+      // 每次真正挂载（关掉页签再打开、刷新后）都先回到历史列表；
+      // 从主对话选中文字点「侧边提问」时会带 openIntent，直接进新线程。
       React.useEffect(() => {
+        const state = sessionState(sessionId)
+        if (state.openIntent === 'thread') {
+          state.openIntent = null
+          return
+        }
         showHistory(sessionId)
       }, [sessionId])
 
@@ -1510,6 +1524,79 @@ window.__ModuleLoader__.load({
         onNew: () => newThreadView(sessionId),
         visible
       })
+    }
+
+    // ── 主对话选中文字时的两个动作 ──────────────────────────────────────────
+    // 通过 slot priority 覆盖 message-quotes 的 quote 表面，同时保留「引用文本」
+    // 原行为，并在旁边加「侧边提问」。
+
+    const SELECTION_CSS = `
+      .dsa-sel-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; }
+      .dsa-sel-btn { padding: 5px 10px; border: none; border-radius: 999px; corner-shape: round; background: var(--dsw-alias-button-floating-fill); --dsw-elevation-stroke-color: var(--dsw-alias-border-l3); box-shadow: var(--dsw-elevation-panel); color: var(--dsw-alias-label-primary); font: var(--dsw-font-xs-13); cursor: pointer; white-space: nowrap; }
+      .dsa-sel-btn:focus-visible, .dsa-sel-btn:hover { background: var(--dsw-alias-button-floating-hover); }
+    `
+
+    function SelectionActions({ dismiss, readText, clearSelection, inputActions, useSession, sideAsk, t }) {
+      const enabled = useSession((session) => !session.removed && (session.subagent === null
+        || (session.subagent.address.mode === 'continuable' && session.subagent.parentAvailable === true)))
+
+      React.useEffect(() => {
+        if (!enabled) dismiss()
+      }, [enabled, dismiss])
+
+      if (!enabled) return null
+
+      const quote = () => {
+        const text = readText()
+        if (text === null) {
+          dismiss()
+          return
+        }
+        if (!inputActions.insertQuote(text)) return
+        clearSelection()
+        dismiss()
+      }
+
+      const ask = () => {
+        const text = readText()
+        if (text === null) {
+          dismiss()
+          return
+        }
+        sideAsk(text)
+        clearSelection()
+        dismiss()
+      }
+
+      return h(
+        React.Fragment,
+        null,
+        h('style', null, SELECTION_CSS),
+        h(
+          'div',
+          { className: 'dsa-sel-actions' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsa-sel-btn',
+              onPointerDown: (event) => event.preventDefault(),
+              onClick: quote
+            },
+            t('select.quote')
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dsa-sel-btn',
+              onPointerDown: (event) => event.preventDefault(),
+              onClick: ask
+            },
+            t('select.ask')
+          )
+        )
+      )
     }
 
     // ── 输入框旁的入口按钮 ──────────────────────────────────────────────────
@@ -1578,6 +1665,38 @@ window.__ModuleLoader__.load({
               ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS }, SideAskTab)
             ),
           'dsh-side-ask: 右侧边栏页签主体'
+        )
+
+        ctx.effect(
+          () =>
+            ctx.slots.inject('conversation.chat.text-interaction', () =>
+              ctx.slots.register(
+                {
+                  name: 'conversation.chat.text-interaction',
+                  key: 'quote',
+                  priority: -1,
+                  locale: NS,
+                  inject: (sessionId) => ({
+                    sideAsk: (text) => {
+                      const clean = String(text ?? '').trim().slice(0, 4000)
+                      if (!clean) return
+                      const state = sessionState(sessionId)
+                      state.openIntent = 'thread'
+                      const quoted = clean.split('\n').map((line) => `> ${line}`).join('\n')
+                      const question = t('select.question', { quote: quoted })
+                      startThread(sessionId, question, titleFrom(clean))
+                      ctx.sidebarRight.openTab(KIND)
+                      // 如果页签已经挂着，openIntent 不会在挂载时被消费，避免它一直留着影响下次重挂。
+                      setTimeout(() => {
+                        if (state.openIntent === 'thread') state.openIntent = null
+                      }, 2000)
+                    }
+                  })
+                },
+                SelectionActions
+              )
+            ),
+          'dsh-side-ask: 选中文字动作'
         )
 
         ctx.effect(

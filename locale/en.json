@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Side ask",
+    "description": "Ask about the current conversation from the right sidebar: browse past side questions, then continue one. Answers inherit its context without writing into or interrupting it."
+  }
+}

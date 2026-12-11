@@ -1,0 +1,886 @@
+/**
+ * 侧问 · dsh-side-ask —— 宿主半边
+ * ============================================================================
+ *
+ * 做的事：
+ *   1. 提供 POST /dsh-side-ask/rpc/ask（SSE 流式），给右侧边栏的「侧问」页签用；
+ *   2. 每次提问都从主对话的 Session 日志重新取上下文（session.deriveMessages()），
+ *      所以主对话后来新增的消息也会被读到；
+ *   3. 侧问的问答不写回主对话：不 append 任何 Session 事件，主 Agent 完全不受影响；
+ *   4. 模型沿用主对话最近一次请求的 provider/model，读不到时退回默认模型。
+ *
+ * 浏览器半边（client.js）只负责画页签、保存侧问线程、把 SSE 增量贴到界面上。
+ */
+
+import { randomUUID } from 'node:crypto'
+
+/** 插件名，与 package.json 的 name 一致。 */
+export const name = 'dsh-side-ask'
+
+/** 侧问接口路径。避开 /api（DSH 在那上面挂了鉴权 fence）。 */
+const ROUTE_PATH = '/dsh-side-ask/rpc/ask'
+
+/** 只读地告诉侧栏：主对话当前用哪个模型（输入卡片右下角显示）。 */
+const SESSION_PATH = '/dsh-side-ask/rpc/session'
+const MODELS_PATH = '/dsh-side-ask/rpc/models'
+const MODEL_INFO_PATH = '/dsh-side-ask/rpc/model'
+
+/** 请求体上限。 */
+const MAX_BODY_BYTES = 256 * 1024
+
+/** 主对话上下文最多带多少字符（按 message 粗算，超出就留最近的消息）。 */
+const MAX_CONTEXT_CHARS = 120_000
+
+/** 单条工具结果 / 普通文本的截断长度。 */
+const TOOL_TEXT_LIMIT = 2_500
+const MESSAGE_TEXT_LIMIT = 8_000
+
+/** 侧问回答的 token 上限。 */
+const ANSWER_MAX_TOKENS = 4_096
+
+/** 单次侧问的兜底时限。 */
+const REQUEST_TIMEOUT_MS = 300_000
+
+/** 侧问专用的系统提示：明确它是旁注助手，没有工具权限，不接管主对话。 */
+const SYSTEM_PROMPT = [
+  '你是一个「侧问」助手。用户正在与另一个主助手进行主对话，现在在侧边栏向你追问。',
+  '下面按时间顺序给出主对话的消息作为上下文：user / assistant / tool 三种角色，较长的工具输出可能已被截断。',
+  '要求：',
+  '1. 直接回答用户这次的侧问，不要复述主对话；回答要具体，能引用上下文里的代码、路径、命令时就引用。',
+  '2. 你只有只读工具 read / grep / glob，可以查看当前工作区的文件；不能写文件、不能执行命令、不能修改任何东西。需要动手操作时，明确说明这部分应由主对话完成。',
+  '3. 侧问不会写入主对话，所以不要尝试「确认」「继续执行」这类会改变状态的动作。',
+  '4. 默认使用用户提问所用的语言作答。'
+].join('\n')
+
+// ── HTTP 小工具 ────────────────────────────────────────────────────────────
+
+function sendJson(res, status, value) {
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': String(Buffer.byteLength(body))
+  })
+  res.end(body)
+}
+
+function badRequest(message) {
+  const error = new Error(message)
+  error.statusCode = 400
+  return error
+}
+
+function readJsonBody(req, limit = MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    let size = 0
+    const chunks = []
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > limit) {
+        reject(badRequest('请求体太大'))
+        req.destroy?.()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => {
+      try {
+        const text = Buffer.concat(chunks).toString('utf8')
+        resolve(text ? JSON.parse(text) : {})
+      } catch {
+        reject(badRequest('请求格式不对（需要 JSON）'))
+      }
+    })
+    req.on('error', reject)
+  })
+}
+
+/** 写一条 SSE 事件。 */
+function sseWrite(res, event) {
+  try {
+    res.write(`data: ${JSON.stringify(event)}\n\n`)
+  } catch {
+    /* 客户端已断开：让上游的 abort 收尾 */
+  }
+}
+
+function clip(text, limit) {
+  const value = String(text ?? '')
+  if (value.length <= limit) return value
+  return `${value.slice(0, limit)}\n…[已截断 ${value.length - limit} 字符]`
+}
+
+// ── 主对话上下文 ──────────────────────────────────────────────────────────
+
+/** 一条消息的粗略字符开销。 */
+function roughCost(row) {
+  let cost = 0
+  for (const block of row.content) {
+    if (block.type === 'text') cost += block.text.length
+    else if (block.type === 'tool-call') cost += block.name.length + block.arguments.length + 32
+  }
+  return cost + 32
+}
+
+/**
+ * 把一条 Session 消息变成请求消息：丢掉 system/developer 和推理块，
+ * 保留文本、工具调用与工具结果（长文本截断）；图片只留占位符。
+ */
+function normalizeMessage(message) {
+  const role = message?.role
+  if (role !== 'user' && role !== 'assistant' && role !== 'tool') return null
+  const blocks = Array.isArray(message.content) ? message.content : []
+  const limit = role === 'tool' ? TOOL_TEXT_LIMIT : MESSAGE_TEXT_LIMIT
+  const content = []
+  for (const block of blocks) {
+    switch (block?.type) {
+      case 'text':
+        if (block.text) content.push({ type: 'text', text: clip(block.text, limit) })
+        break
+      case 'tool-call':
+        content.push({
+          type: 'tool-call',
+          id: block.id,
+          name: block.name,
+          arguments: clip(block.arguments, 1_500)
+        })
+        break
+      case 'image':
+        content.push({ type: 'text', text: '[图片已省略]' })
+        break
+      default:
+        // reasoning / file / tool-addition / tool-removal 不进入侧问上下文
+        break
+    }
+  }
+  if (content.length === 0) return null
+
+  if (role === 'tool') {
+    return {
+      role: 'tool',
+      id: message.id,
+      content,
+      source: message.source,
+      toolCallId: message.toolCallId,
+      ...(message.isError ? { isError: true } : {})
+    }
+  }
+  if (role === 'assistant') {
+    // 不带 replayState：推理块已被丢掉，旧的供应商重放状态反而可能对不上。
+    const source = message.source ?? {}
+    return {
+      role: 'assistant',
+      id: message.id,
+      content,
+      source: { kind: 'model', provider: source.provider, model: source.model }
+    }
+  }
+  return { role: 'user', id: message.id, content, source: message.source }
+}
+
+/**
+ * 修剪工具调用配对：
+ *   - 窗口开头孤立的工具结果（其 assistant tool-call 已被裁掉）删掉；
+ *   - 结尾尚未拿到结果的 tool-call 删掉（主对话可能正跑到一半）；
+ *   - 找不到对应 tool-call 的孤立工具结果删掉。
+ */
+function sanitizeToolPairs(rows) {
+  const list = rows.slice()
+
+  while (list.length > 0) {
+    const first = list[0]
+    if (first.role === 'tool') {
+      list.shift()
+      continue
+    }
+    if (first.role === 'assistant' && first.content.some((block) => block.type === 'tool-call')) {
+      list.shift()
+      while (list[0]?.role === 'tool') list.shift()
+      continue
+    }
+    break
+  }
+
+  const last = list[list.length - 1]
+  if (last?.role === 'assistant' && last.content.some((block) => block.type === 'tool-call')) {
+    last.content = last.content.filter((block) => block.type !== 'tool-call')
+    if (last.content.length === 0) list.pop()
+  }
+
+  const calls = new Set()
+  const out = []
+  for (const row of list) {
+    if (row.role === 'assistant') {
+      for (const block of row.content) {
+        if (block.type === 'tool-call') calls.add(block.id)
+      }
+      out.push(row)
+    } else if (row.role === 'tool') {
+      if (calls.has(row.toolCallId)) out.push(row)
+    } else {
+      out.push(row)
+    }
+  }
+  return out
+}
+
+/** 取主对话最近的上下文，控制在字符预算内。 */
+function buildContext(session, budget) {
+  const rows = []
+  for (const message of session.deriveMessages()) {
+    const row = normalizeMessage(message)
+    if (row) rows.push(row)
+  }
+  const picked = []
+  let used = 0
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    const row = rows[index]
+    const cost = roughCost(row)
+    if (picked.length > 0 && used + cost > budget) break
+    picked.unshift(row)
+    used += cost
+  }
+  return sanitizeToolPairs(picked)
+}
+
+/** 侧问自己的历史问答（由浏览器半边随请求带上），让同一页签里的追问能接上。 */
+function buildSideHistory(history, route) {
+  if (!Array.isArray(history)) return []
+  const rows = []
+  for (const item of history.slice(-20)) {
+    if (!item || typeof item.text !== 'string') continue
+    const text = item.text.trim()
+    if (!text) continue
+    if (item.role === 'user') {
+      rows.push({ role: 'user', content: [{ type: 'text', text: clip(text, 6_000) }] })
+    } else if (item.role === 'assistant') {
+      // 侧问历史里的 assistant 需要完整 Message 形状；id 只是占位，不参与路由。
+      rows.push({
+        role: 'assistant',
+        id: randomUUID(),
+        content: [{ type: 'text', text: clip(text, 6_000) }],
+        source: { kind: 'model', provider: route.provider, model: route.model }
+      })
+    }
+  }
+  return rows
+}
+
+/** 主对话最近一次请求的 provider/model，读不到就用默认模型。 */
+function resolveRoute(ctx, session) {
+  try {
+    const config = session.requestHeader?.()?.config
+    if (config?.provider && config?.model) {
+      return { provider: config.provider, model: config.model }
+    }
+  } catch {
+    /* 没有请求头就继续走默认模型 */
+  }
+  try {
+    const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
+    if (selection?.provider && selection?.model) {
+      return { provider: selection.provider, model: selection.model }
+    }
+  } catch {
+    /* 默认模型也读不到就返回 undefined */
+  }
+  return undefined
+}
+
+// ── 只读工具（read / grep / glob）────────────────────────────────────────
+
+const MAX_TOOL_ROUNDS = 5
+const TOOL_OUTPUT_LIMIT = 24_000
+const MAX_WALK_FILES = 4_000
+const IGNORED_DIRS = new Set([
+  '.git', 'node_modules', 'dist', 'build', '.venv', 'venv', '__pycache__',
+  '.next', '.cache', '.turbo', 'target', '.pytest_cache'
+])
+
+/** 侧问可用的工具：只有读，没有写/执行。 */
+const READ_ONLY_TOOLS = [
+  {
+    name: 'read',
+    description: 'Read a UTF-8 text file inside the current workspace. Returns numbered lines.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File path relative to the workspace root.' },
+        offset: { type: 'number', description: '1-based first line to return. Default 1.' },
+        limit: { type: 'number', description: 'Maximum lines to return. Default 200, max 400.' }
+      },
+      required: ['path'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'grep',
+    description: 'Search text files inside the current workspace with a regular expression. Returns path:line: text.',
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'JavaScript regular expression source.' },
+        path: { type: 'string', description: 'Directory or file to search, relative to the workspace root.' },
+        include: { type: 'string', description: 'Only search files whose relative path matches this glob, e.g. *.ts.' },
+        ignore_case: { type: 'boolean', description: 'Case-insensitive search.' },
+        max_results: { type: 'number', description: 'Maximum matching lines. Default 100, max 300.' }
+      },
+      required: ['pattern'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'glob',
+    description: 'List files inside the current workspace whose relative path matches a glob pattern.',
+    parameters: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob such as **/*.ts or src/*.json.' },
+        path: { type: 'string', description: 'Directory to search from, relative to the workspace root.' }
+      },
+      required: ['pattern'],
+      additionalProperties: false
+    }
+  }
+]
+
+/** 当前 Session 的工作区目录。 */
+function sessionCwd(ctx, session) {
+  try {
+    const dir = ctx.get('workingDirectory')?.get(session)
+    if (dir) return dir
+  } catch {
+    /* 继续用 header.cwd */
+  }
+  return session.header?.cwd
+}
+
+/** 解析路径并确认它没有跑出工作区。 */
+async function resolveWorkspaceTarget(fs, root, path) {
+  const rootTarget = await fs.resolve(root)
+  const target = await fs.resolve(path && String(path).trim() ? String(path) : '.', { cwd: root })
+  if (!fs.contains(rootTarget, target)) {
+    throw new Error(`路径不在工作区内：${path}`)
+  }
+  return { rootTarget, target }
+}
+
+/** 极简 glob → RegExp：支持 *、?、**，够侧问查文件用。 */
+function globToRegExp(pattern) {
+  let source = String(pattern ?? '').trim().replace(/^\.\//, '').replace(/\\/g, '/')
+  if (!source) source = '**'
+  let out = ''
+  for (let i = 0; i < source.length; i += 1) {
+    const char = source[i]
+    if (char === '*') {
+      if (source[i + 1] === '*') {
+        i += 1
+        if (source[i + 1] === '/') {
+          i += 1
+          out += '(?:[^/]+/)*'
+        } else {
+          out += '.*'
+        }
+      } else {
+        out += '[^/]*'
+      }
+    } else if (char === '?') {
+      out += '[^/]'
+    } else {
+      out += char.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${out}$`)
+}
+
+/** 递归列出文件（跳过依赖/构建/缓存目录）。 */
+async function walkFiles(fs, dirTarget, relPrefix, out, depth) {
+  if (out.length >= MAX_WALK_FILES || depth > 12) return
+  let entries
+  try {
+    entries = await fs.listDir(dirTarget)
+  } catch {
+    return
+  }
+  for (const entry of entries) {
+    const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name
+    if (entry.type === 'directory') {
+      if (IGNORED_DIRS.has(entry.name)) continue
+      await walkFiles(fs, entry.target, rel, out, depth + 1)
+    } else if (entry.type === 'file') {
+      out.push({ rel, name: entry.name, target: entry.target, size: entry.size })
+      if (out.length >= MAX_WALK_FILES) return
+    }
+  }
+}
+
+async function runReadTool(ctx, session, args) {
+  const fs = ctx.get('fs')
+  if (!fs) throw new Error('宿主缺少 fs 服务')
+  const cwd = sessionCwd(ctx, session)
+  if (!cwd) throw new Error('不知道当前工作区')
+  const path = String(args?.path ?? '')
+  if (!path) throw new Error('缺少 path')
+  const { target } = await resolveWorkspaceTarget(fs, cwd, path)
+  const info = await fs.stat(target)
+  if (!info) throw new Error(`文件不存在：${path}`)
+  if (info.type !== 'file') throw new Error(`不是普通文件：${path}`)
+  if (info.size !== undefined && info.size > 2_000_000) throw new Error(`文件太大（${info.size} 字节），请用 offset/limit 或 grep 定位`)
+  const text = await fs.readText(target)
+  const lines = text.split('\n')
+  const offset = Math.max(1, Math.floor(Number(args?.offset) || 1))
+  const limit = Math.min(400, Math.max(1, Math.floor(Number(args?.limit) || 200)))
+  const slice = lines.slice(offset - 1, offset - 1 + limit)
+  const body = slice.map((line, index) => `${String(offset + index).padStart(5)}→${line}`).join('\n')
+  const suffix = offset - 1 + slice.length < lines.length
+    ? `\n…（共 ${lines.length} 行，已读到第 ${offset + slice.length - 1} 行）`
+    : ''
+  return clip(body, TOOL_OUTPUT_LIMIT) + suffix
+}
+
+async function runGrepTool(ctx, session, args) {
+  const fs = ctx.get('fs')
+  if (!fs) throw new Error('宿主缺少 fs 服务')
+  const cwd = sessionCwd(ctx, session)
+  if (!cwd) throw new Error('不知道当前工作区')
+  let pattern
+  try {
+    pattern = new RegExp(String(args?.pattern ?? ''), args?.ignore_case ? 'i' : '')
+  } catch {
+    throw new Error('正则表达式无效')
+  }
+  if (!String(args?.pattern ?? '')) throw new Error('缺少 pattern')
+  const include = args?.include ? globToRegExp(args.include) : null
+  const includePlain = Boolean(args?.include) && !String(args.include).includes('/')
+  const limit = Math.min(300, Math.max(1, Math.floor(Number(args?.max_results) || 100)))
+  const { rootTarget } = await resolveWorkspaceTarget(fs, cwd, args?.path)
+  const files = []
+  const info = await fs.stat(rootTarget)
+  if (info?.type === 'file') {
+    files.push({ rel: '', name: '', target: rootTarget })
+  } else {
+    await walkFiles(fs, rootTarget, '', files, 0)
+  }
+  const out = []
+  const started = Date.now()
+  for (const file of files) {
+    if (Date.now() - started > 8_000) {
+      out.push('…（搜索超过 8 秒，结果不完整）')
+      break
+    }
+    if (include && file.rel) {
+      const hit = includePlain ? include.test(file.rel) || include.test(file.name) : include.test(file.rel)
+      if (!hit) continue
+    }
+    if (file.size !== undefined && file.size > 1_000_000) continue
+    let text
+    try {
+      text = await fs.readText(file.target)
+    } catch {
+      continue
+    }
+    const lines = text.split('\n')
+    for (let index = 0; index < lines.length; index += 1) {
+      if (!pattern.test(lines[index])) continue
+      out.push(`${file.rel || '<file>'}:${index + 1}: ${clip(lines[index].trim(), 300)}`)
+      if (out.length >= limit) return out.join('\n')
+    }
+  }
+  return out.length > 0 ? out.join('\n') : '（没有匹配）'
+}
+
+async function runGlobTool(ctx, session, args) {
+  const fs = ctx.get('fs')
+  if (!fs) throw new Error('宿主缺少 fs 服务')
+  const cwd = sessionCwd(ctx, session)
+  if (!cwd) throw new Error('不知道当前工作区')
+  const matcher = globToRegExp(args?.pattern)
+  const plain = !String(args?.pattern ?? '').includes('/')
+  const prefix = String(args?.path ?? '').trim().replace(/^\.\//, '').replace(/\/+$/, '')
+  const { rootTarget } = await resolveWorkspaceTarget(fs, cwd, args?.path)
+  const info = await fs.stat(rootTarget)
+  if (info?.type === 'file') {
+    return matcher.test('') ? '<file>' : '（没有匹配）'
+  }
+  const files = []
+  await walkFiles(fs, rootTarget, '', files, 0)
+  const out = []
+  for (const file of files) {
+    const candidates = prefix ? [file.rel, `${prefix}/${file.rel}`] : [file.rel]
+    const hit = candidates.some((candidate) =>
+      plain ? matcher.test(candidate) || matcher.test(file.name) : matcher.test(candidate)
+    )
+    if (!hit) continue
+    out.push(file.rel)
+    if (out.length >= 400) break
+  }
+  return out.length > 0 ? out.join('\n') : '（没有匹配）'
+}
+
+/** 执行一次只读工具调用，返回文本结果。 */
+async function runReadOnlyTool(ctx, session, call) {
+  let args
+  try {
+    args = call.arguments ? JSON.parse(call.arguments) : {}
+  } catch {
+    throw new Error('工具参数不是合法 JSON')
+  }
+  if (call.name === 'read') return runReadTool(ctx, session, args)
+  if (call.name === 'grep') return runGrepTool(ctx, session, args)
+  if (call.name === 'glob') return runGlobTool(ctx, session, args)
+  throw new Error(`未知工具：${call.name}`)
+}
+
+function toolLabel(call) {
+  let args = {}
+  try {
+    args = call.arguments ? JSON.parse(call.arguments) : {}
+  } catch {
+    /* 参数坏掉时只显示工具名 */
+  }
+  if (call.name === 'read') return `读取 ${args.path ?? ''}`
+  if (call.name === 'grep') return `搜索 ${args.pattern ?? ''}`
+  if (call.name === 'glob') return `匹配 ${args.pattern ?? ''}`
+  return call.name
+}
+
+// ── 模型目录 ──────────────────────────────────────────────────────────────
+
+async function handleModels(ctx, req, res) {
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { ok: false, error: '只接受 GET' })
+    return
+  }
+  const llm = ctx.get('llm')
+  if (!llm) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 llm 服务' })
+    return
+  }
+  const providers = []
+  for (const provider of llm.listProviders()) {
+    let models = []
+    try {
+      models = await llm.listModels(provider.id)
+    } catch {
+      /* 单个 provider 取不到就留空 */
+    }
+    providers.push({
+      id: provider.id,
+      name: provider.name,
+      models: models.map((model) => ({ id: model.id, name: model.name }))
+    })
+  }
+  sendJson(res, 200, { ok: true, providers })
+}
+
+async function handleModelInfo(ctx, req, res) {
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { ok: false, error: '只接受 GET' })
+    return
+  }
+  let url
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    url = null
+  }
+  const provider = url?.searchParams.get('provider') ?? ''
+  const model = url?.searchParams.get('model') ?? ''
+  if (!provider || !model) {
+    sendJson(res, 400, { ok: false, error: '缺少 provider / model' })
+    return
+  }
+  const llm = ctx.get('llm')
+  if (!llm) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 llm 服务' })
+    return
+  }
+  try {
+    const info = await llm.resolveModelInfo(provider, model)
+    sendJson(res, 200, {
+      ok: true,
+      provider,
+      model,
+      reasoning: info.reasoning ?? null,
+      contextWindow: info.context?.contextWindow ?? null,
+      inputModalities: info.inputModalities ?? null
+    })
+  } catch (error) {
+    sendJson(res, 400, { ok: false, error: String(error?.message ?? error) })
+  }
+}
+
+// ── 请求处理 ──────────────────────────────────────────────────────────────
+
+/**
+ * 只读查询：侧栏输入卡片显示主对话当前的 provider/model。
+ * 读不到就返回 null，由前端退回「与主对话同模型」。
+ */
+function handleSessionInfo(ctx, req, res) {
+  if (req.method !== 'GET') {
+    sendJson(res, 405, { ok: false, error: '只接受 GET' })
+    return
+  }
+  let sessionId = ''
+  try {
+    sessionId = new URL(req.url ?? '/', 'http://localhost').searchParams.get('sessionId') ?? ''
+  } catch {
+    sessionId = ''
+  }
+  if (!sessionId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId' })
+    return
+  }
+  const session = ctx.get('sessions')?.get(sessionId)
+  if (!session) {
+    sendJson(res, 404, { ok: false, error: '当前主对话不在主机上（可能已关闭或尚未启动）' })
+    return
+  }
+  const route = resolveRoute(ctx, session)
+  sendJson(res, 200, { ok: true, provider: route?.provider ?? null, model: route?.model ?? null })
+}
+
+async function handleAsk(ctx, req, res) {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { allow: 'POST,OPTIONS' })
+    res.end()
+    return
+  }
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '侧问只接受 POST' })
+    return
+  }
+
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, {
+      ok: false,
+      error: String(error?.message ?? error)
+    })
+    return
+  }
+
+  const sessionId = String(body?.sessionId ?? '')
+  const question = String(body?.question ?? '').trim()
+  if (!sessionId) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId' })
+    return
+  }
+  if (!question) {
+    sendJson(res, 400, { ok: false, error: '问题为空' })
+    return
+  }
+
+  const sessions = ctx.get('sessions')
+  const llm = ctx.get('llm')
+  if (!sessions || !llm) {
+    sendJson(res, 501, { ok: false, error: '宿主缺少 sessions / llm 服务' })
+    return
+  }
+
+  const session = sessions.get(sessionId)
+  if (!session) {
+    sendJson(res, 404, { ok: false, error: '当前主对话不在主机上（可能已关闭或尚未启动）' })
+    return
+  }
+
+  // 侧栏可以指定模型与思考等级；没指定或无效就跟随主对话。
+  let route = null
+  if (typeof body?.provider === 'string' && typeof body?.model === 'string' && body.provider && body.model) {
+    try {
+      const known = llm.listProviders().some((provider) => provider.id === body.provider)
+      if (known) route = { provider: body.provider, model: body.model }
+    } catch {
+      route = null
+    }
+  }
+  if (!route) route = resolveRoute(ctx, session)
+  if (!route) {
+    sendJson(res, 409, { ok: false, error: '无法确定使用的模型' })
+    return
+  }
+  const reasoningEffort = typeof body?.reasoningEffort === 'string'
+    && body.reasoningEffort !== '' && body.reasoningEffort !== 'default'
+    ? body.reasoningEffort
+    : undefined
+
+  let context
+  let messages
+  try {
+    context = buildContext(session, MAX_CONTEXT_CHARS)
+    messages = [
+      ...context,
+      ...buildSideHistory(body?.history, route),
+      { role: 'user', content: [{ type: 'text', text: question }] }
+    ]
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: `读取主对话上下文失败：${String(error?.message ?? error)}` })
+    return
+  }
+
+  res.writeHead(200, {
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store, no-transform',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no'
+  })
+  res.flushHeaders?.()
+  // 客户端中途断开时 write 会触发 EPIPE；不让它变成未处理的 'error' 事件。
+  res.on('error', () => {})
+
+  sseWrite(res, {
+    type: 'meta',
+    provider: route.provider,
+    model: route.model,
+    reasoningEffort: reasoningEffort ?? null,
+    inherited: context.length
+  })
+
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  req.on('close', () => controller.abort())
+
+  let finished = false
+  try {
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      const textParts = []
+      const calls = new Map()
+      let finish = null
+
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system: SYSTEM_PROMPT,
+        messages,
+        tools: READ_ONLY_TOOLS,
+        maxTokens: ANSWER_MAX_TOKENS,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        signal: controller.signal,
+        sessionId,
+        purpose: 'side-ask'
+      })) {
+        if (chunk.type === 'text-delta') {
+          textParts.push(chunk.text)
+          sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'tool-call-delta') {
+          const key = chunk.id || `call-${round}-${calls.size}`
+          let call = calls.get(key)
+          if (!call) {
+            call = { id: key, name: '', arguments: '' }
+            calls.set(key, call)
+          }
+          if (chunk.name) call.name = chunk.name
+          call.arguments += chunk.argumentsDelta ?? ''
+        } else if (chunk.type === 'finish') {
+          finish = chunk.reason
+          if (finish?.kind === 'error' || finish?.kind === 'aborted') {
+            sseWrite(res, {
+              type: 'error',
+              message: finish.failure?.message || '模型调用失败'
+            })
+            finished = true
+          }
+        }
+      }
+
+      if (finished) break
+      const usableCalls = [...calls.values()].filter((call) => call.name)
+      if (usableCalls.length === 0) break
+
+      const text = textParts.join('')
+      const assistantContent = []
+      if (text) assistantContent.push({ type: 'text', text })
+      for (const call of usableCalls) {
+        assistantContent.push({
+          type: 'tool-call',
+          id: call.id,
+          name: call.name,
+          arguments: call.arguments
+        })
+      }
+      messages.push({
+        role: 'assistant',
+        id: randomUUID(),
+        content: assistantContent,
+        source: { kind: 'model', provider: route.provider, model: route.model }
+      })
+
+      for (const call of usableCalls) {
+        const label = toolLabel(call)
+        sseWrite(res, { type: 'tool', phase: 'start', name: call.name, label })
+        let output
+        let isError = false
+        try {
+          output = await runReadOnlyTool(ctx, session, call)
+        } catch (error) {
+          output = `工具执行失败：${String(error?.message ?? error)}`
+          isError = true
+        }
+        sseWrite(res, { type: 'tool', phase: 'done', name: call.name, label })
+        messages.push({
+          role: 'tool',
+          id: randomUUID(),
+          content: [{ type: 'text', text: clip(output, TOOL_OUTPUT_LIMIT) }],
+          source: { kind: 'tool', callId: call.id },
+          toolCallId: call.id,
+          ...(isError ? { isError: true } : {})
+        })
+      }
+    }
+
+    if (!finished) sseWrite(res, { type: 'done' })
+  } catch (error) {
+    const message = controller.signal.aborted
+      ? '侧问已停止或超时'
+      : String(error?.message ?? error)
+    sseWrite(res, { type: 'error', message })
+  } finally {
+    clearTimeout(timer)
+    res.end()
+  }
+}
+
+// ── 宿主插件 ──────────────────────────────────────────────────────────────
+
+/**
+ * @param ctx 宿主 cordis 上下文
+ */
+export function apply(ctx) {
+  ctx.inject(['webServer'], (scoped) => {
+    scoped.effect(
+      () => {
+        const disposeInfo = scoped.webServer.register({
+          kind: 'exact',
+          path: SESSION_PATH,
+          handler: (req, res) => handleSessionInfo(scoped, req, res)
+        })
+        const disposeAsk = scoped.webServer.register({
+          kind: 'exact',
+          path: ROUTE_PATH,
+          handler: (req, res) => handleAsk(scoped, req, res)
+        })
+        const disposeModels = scoped.webServer.register({
+          kind: 'exact',
+          path: MODELS_PATH,
+          handler: (req, res) => handleModels(scoped, req, res)
+        })
+        const disposeModelInfo = scoped.webServer.register({
+          kind: 'exact',
+          path: MODEL_INFO_PATH,
+          handler: (req, res) => handleModelInfo(scoped, req, res)
+        })
+        return () => {
+          disposeInfo()
+          disposeAsk()
+          disposeModels()
+          disposeModelInfo()
+        }
+      },
+      'dsh-side-ask: 侧问接口'
+    )
+
+    scoped.logger?.info?.(`[${name}] 就绪：侧问接口 ${ROUTE_PATH}`)
+  })
+}

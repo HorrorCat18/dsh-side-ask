@@ -1,0 +1,51 @@
+{
+  "name": "dsh-side-ask",
+  "version": "1.0.0",
+  "description": "侧问：在右侧边栏就当前主对话提问，回答继承主对话上下文且不打断主对话。",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right"
+      ]
+    }
+  },
+  "license": "MIT",
+  "author": "Espresso <espresso.horrorcat@gmail.com>",
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "sidebar",
+    "side-ask",
+    "chat"
+  ],
+  "engines": {
+    "dsh": ">=0.2.2-alpha.2"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check client.js"
+  }
+}

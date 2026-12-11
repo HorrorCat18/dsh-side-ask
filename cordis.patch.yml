@@ -1,0 +1,6 @@
+# 侧问 · dsh-side-ask —— bundle patch
+# 把插件插进当前 profile 的加载列表：宿主半边提供 /dsh-side-ask/rpc/ask，
+# 浏览器半边注册右侧边栏的「侧问」页签和输入框旁的入口按钮。
+- insert:
+    - id: side-ask
+      name: dsh-side-ask

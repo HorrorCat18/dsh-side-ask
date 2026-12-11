@@ -1,0 +1,1608 @@
+/**
+ * 侧边提问 · dsh-side-ask —— 浏览器半边
+ * ============================================================================
+ *
+ * 结构（对齐反重力的侧边提问）：
+ *   1. 点输入框右侧的「侧边提问」按钮 → 右侧边栏页签先显示历史列表；
+ *   2. 历史列表按最近更新排序，点一条继续追问，垃圾桶删除；
+ *   3. 「新提问」进入空白线程；发送第一条问题后自动生成标题；
+ *   4. 线程里的输入框按 DSH 主输入框的样式做：圆角卡片、无边框输入区、
+ *      左下 + / 只读标识，右下模型与蓝色圆形发送键；
+ *   5. 每次提问都把当前 Session 的 id 和本线程历史发给宿主，宿主读主对话
+ *      日志拼上下文、流式回答；侧边提问不写入主对话。
+ *
+ * 线程按 SessionId 存在 localStorage（v2 多线程；v1 单线程自动迁移）。
+ */
+
+window.__ModuleLoader__.load({
+  id: 'dsh-side-ask',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+
+    /** 与宿主 index.js 的 ROUTE_PATH 必须一致。 */
+    const ROUTE_ASK = '/dsh-side-ask/rpc/ask'
+    const ROUTE_SESSION = '/dsh-side-ask/rpc/session'
+    const ROUTE_MODELS = '/dsh-side-ask/rpc/models'
+    const ROUTE_MODEL_INFO = '/dsh-side-ask/rpc/model'
+    /** 语言命名空间。 */
+    const NS = 'sideAsk'
+    /** 右侧边栏的页签类型（kind 与实现 id）。 */
+    const KIND = 'sideask'
+    const TAB_ID = 'dsh-side-ask'
+    /** 本地存储。 */
+    const STORAGE_V2 = 'dsh.side-ask.threads.v2.'
+    const STORAGE_V1 = 'dsh.side-ask.thread.v1.'
+    const STORAGE_PREFS = 'dsh.side-ask.prefs.v1.'
+    const MAX_THREADS = 40
+    const MAX_ITEMS = 40
+
+    // ── 文案 ────────────────────────────────────────────────────────────────
+
+    const ZH = {
+      'tab.title': '侧边提问',
+      'open.label': '侧边提问',
+      'open.tooltip': '侧边提问：就当前主对话提问（不会打断主对话）',
+      'guide.title': '侧边提问',
+      'guide.description': '就当前主对话追问，回答继承上下文但不写回主对话。',
+      'history.title': '侧边提问',
+      'history.new': '新提问',
+      'history.empty.title': '还没有侧边提问',
+      'history.empty.body': '点「新提问」，就当前主对话问一个问题。回答会读取主对话的上下文。',
+      'history.empty.action': '新提问',
+      'history.streaming': '回答中…',
+      'history.delete': '删除这条提问',
+      'thread.back': '返回历史',
+      'thread.newTitle': '新提问',
+      'thread.delete': '删除这条提问',
+      'thread.context': '继承主对话',
+      'thread.inherited': '已继承 {count} 条消息',
+      'thread.example1': '总结一下目前的进展',
+      'thread.example2': '接下来最该做什么？',
+      'thread.empty.title': '就主对话提问',
+      'thread.empty.body': '回答会读取当前会话的上下文，但不会写入主对话，也不会打断主对话继续执行。',
+      'composer.placeholder': '问一句…（Enter 发送，Shift+Enter 换行）',
+      'composer.send': '发送',
+      'composer.stop': '停止',
+      'composer.new': '新提问',
+      'composer.readonly': '只读',
+      'composer.readonly.tooltip': '侧边提问只读主对话：不改文件，也不写入主对话',
+      'composer.modelFallback': '与主对话同模型',
+      'menu.model': '模型',
+      'menu.follow': '跟随主对话',
+      'menu.effort': '思考等级',
+      'menu.effortDefault': '模型默认',
+      'menu.noEffort': '该模型不支持思考等级',
+      'menu.noRoute': '主对话模型未知',
+      'menu.loading': '加载中…',
+      'menu.failed': '加载失败',
+      'status.thinking': '正在读主对话并回答…',
+      'status.stopped': '已停止',
+      'msg.copy': '复制',
+      'msg.copied': '已复制',
+      'error.label': '侧边提问失败',
+      'time.justNow': '刚刚',
+      'time.minutesAgo': '{n} 分钟前',
+      'time.hoursAgo': '{n} 小时前',
+      'time.daysAgo': '{n} 天前'
+    }
+
+    const EN = {
+      'tab.title': 'Side ask',
+      'open.label': 'Side ask',
+      'open.tooltip': 'Side ask: ask about this conversation without interrupting it',
+      'guide.title': 'Side ask',
+      'guide.description': 'Ask a follow-up about this conversation without writing into it.',
+      'history.title': 'Side ask',
+      'history.new': 'New question',
+      'history.empty.title': 'No side questions yet',
+      'history.empty.body': 'Choose “New question” and ask something about this conversation. Answers read its context.',
+      'history.empty.action': 'New question',
+      'history.streaming': 'Answering…',
+      'history.delete': 'Delete this question',
+      'thread.back': 'Back to history',
+      'thread.newTitle': 'New question',
+      'thread.delete': 'Delete this question',
+      'thread.context': 'Inherits this chat',
+      'thread.inherited': '{count} messages inherited',
+      'thread.example1': 'Summarize the progress so far',
+      'thread.example2': 'What should happen next?',
+      'thread.empty.title': 'Ask about this chat',
+      'thread.empty.body': 'Answers read the current conversation, but nothing is written back and the main agent keeps running.',
+      'composer.placeholder': 'Ask a side question… (Enter to send, Shift+Enter for a newline)',
+      'composer.send': 'Send',
+      'composer.stop': 'Stop',
+      'composer.new': 'New question',
+      'composer.readonly': 'Read only',
+      'composer.readonly.tooltip': 'Side asks only read this chat: no file changes and nothing written back',
+      'composer.modelFallback': 'Same model as this chat',
+      'menu.model': 'Model',
+      'menu.follow': 'Follow this chat',
+      'menu.effort': 'Reasoning effort',
+      'menu.effortDefault': 'Model default',
+      'menu.noEffort': 'This model has no reasoning levels',
+      'menu.noRoute': 'The chat model is unknown',
+      'menu.loading': 'Loading…',
+      'menu.failed': 'Failed to load',
+      'status.thinking': 'Reading this chat and answering…',
+      'status.stopped': 'Stopped',
+      'msg.copy': 'Copy',
+      'msg.copied': 'Copied',
+      'error.label': 'Side ask failed',
+      'time.justNow': 'just now',
+      'time.minutesAgo': '{n} min ago',
+      'time.hoursAgo': '{n} h ago',
+      'time.daysAgo': '{n} d ago'
+    }
+
+    // ── 状态（按 SessionId）─────────────────────────────────────────────────
+
+    const sessions = new Map()
+    const listeners = new Map()
+
+    function blankSession() {
+      return {
+        threads: [],
+        activeId: null,
+        /** 'history' | 'thread'，不落盘：刷新后总是先回到历史。 */
+        view: 'history',
+        route: null,
+        routeLoading: false,
+        prefs: { provider: null, model: null, reasoningEffort: null },
+        catalog: null,
+        catalogLoading: false,
+        modelInfo: new Map(),
+        revision: 0
+      }
+    }
+
+    function cleanItems(items, fallbackAt) {
+      if (!Array.isArray(items)) return []
+      const fallback = Number(fallbackAt) || Date.now()
+      return items
+        .filter(
+          (item) =>
+            item &&
+            (item.role === 'user' || item.role === 'assistant') &&
+            typeof item.text === 'string' &&
+            item.text.trim()
+        )
+        .slice(-MAX_ITEMS)
+        .map((item) => ({
+          role: item.role,
+          text: item.text,
+          at: Number(item.at) || fallback
+        }))
+    }
+
+    function cleanThreads(raw) {
+      if (!Array.isArray(raw)) return []
+      const seen = new Set()
+      const threads = []
+      for (const value of raw) {
+        if (!value || typeof value.id !== 'string' || seen.has(value.id)) continue
+        seen.add(value.id)
+        const items = cleanItems(value.items, Number(value.updatedAt) || Number(value.createdAt))
+        if (items.length === 0) continue
+        threads.push({
+          id: value.id,
+          title: typeof value.title === 'string' && value.title.trim() ? value.title : items[0].text.slice(0, 42),
+          createdAt: Number(value.createdAt) || Date.now(),
+          updatedAt: Number(value.updatedAt) || Number(value.createdAt) || Date.now(),
+          items,
+          error: null,
+          meta: null,
+          streaming: false,
+          controller: null
+        })
+      }
+      threads.sort((a, b) => b.updatedAt - a.updatedAt)
+      return threads.slice(0, MAX_THREADS)
+    }
+
+    function loadSession(sessionId) {
+      const state = blankSession()
+      try {
+        const raw = JSON.parse(window.localStorage.getItem(STORAGE_V2 + sessionId) ?? 'null')
+        state.threads = cleanThreads(raw?.threads)
+      } catch {
+        /* 坏数据按空处理 */
+      }
+      if (state.threads.length === 0) migrateV1(sessionId, state)
+      try {
+        const prefs = JSON.parse(window.localStorage.getItem(STORAGE_PREFS + sessionId) ?? 'null')
+        if (prefs && typeof prefs === 'object') {
+          state.prefs = {
+            provider: typeof prefs.provider === 'string' ? prefs.provider : null,
+            model: typeof prefs.model === 'string' ? prefs.model : null,
+            reasoningEffort: typeof prefs.reasoningEffort === 'string' ? prefs.reasoningEffort : null
+          }
+        }
+      } catch {
+        /* 坏数据按跟随主对话 */
+      }
+      return state
+    }
+
+    /** 旧版单线程 → 迁移成一条历史，避免升级后丢内容。 */
+    function migrateV1(sessionId, state) {
+      try {
+        const raw = JSON.parse(window.localStorage.getItem(STORAGE_V1 + sessionId) ?? 'null')
+        const items = cleanItems(raw?.items, Date.now())
+        if (items.length === 0) return
+        const first = items.find((item) => item.role === 'user') ?? items[0]
+        const now = Date.now()
+        state.threads = [
+          {
+            id: `t-${now.toString(36)}`,
+            title: titleFrom(first.text),
+            createdAt: now,
+            updatedAt: now,
+            items,
+            error: null,
+            meta: null,
+            streaming: false,
+            controller: null
+          }
+        ]
+        window.localStorage.removeItem(STORAGE_V1 + sessionId)
+        persist(sessionId, state)
+      } catch {
+        /* 迁移失败就保留旧键 */
+      }
+    }
+
+    function sessionState(sessionId) {
+      let state = sessions.get(sessionId)
+      if (!state) {
+        state = loadSession(sessionId)
+        sessions.set(sessionId, state)
+      }
+      return state
+    }
+
+    function subscribe(sessionId, listener) {
+      let set = listeners.get(sessionId)
+      if (!set) {
+        set = new Set()
+        listeners.set(sessionId, set)
+      }
+      set.add(listener)
+      return () => {
+        set.delete(listener)
+        if (set.size === 0) listeners.delete(sessionId)
+      }
+    }
+
+    function notify(sessionId) {
+      const state = sessions.get(sessionId)
+      if (state) state.revision += 1
+      const set = listeners.get(sessionId)
+      if (!set) return
+      for (const listener of [...set]) {
+        try {
+          listener()
+        } catch {
+          /* 一个订阅者出错不拖累其它 */
+        }
+      }
+    }
+
+    function persist(sessionId, explicit) {
+      const state = explicit ?? sessions.get(sessionId)
+      if (!state) return
+      try {
+        const threads = state.threads.slice(0, MAX_THREADS).map((thread) => ({
+          id: thread.id,
+          title: thread.title,
+          createdAt: thread.createdAt,
+          updatedAt: thread.updatedAt,
+          items: thread.items
+            .filter((item) => !item.pending && item.text && item.text.trim())
+            .slice(-MAX_ITEMS)
+            .map((item) => ({ role: item.role, text: item.text, at: item.at || Date.now() }))
+        }))
+        window.localStorage.setItem(STORAGE_V2 + sessionId, JSON.stringify({ threads }))
+      } catch {
+        /* 存储满或隐私模式：不持久化也不影响本次使用 */
+      }
+    }
+
+    function titleFrom(question) {
+      const clean = String(question ?? '').replace(/\s+/g, ' ').trim()
+      if (!clean) return ''
+      const first = clean.split(/[。！？!?；;\n]/)[0] || clean
+      return first.length > 42 ? `${first.slice(0, 42)}…` : first
+    }
+
+    function newThreadId() {
+      return `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`
+    }
+
+    function showHistory(sessionId) {
+      const state = sessionState(sessionId)
+      state.view = 'history'
+      notify(sessionId)
+    }
+
+    function newThreadView(sessionId) {
+      const state = sessionState(sessionId)
+      state.activeId = null
+      state.view = 'thread'
+      notify(sessionId)
+    }
+
+    function openThread(sessionId, threadId) {
+      const state = sessionState(sessionId)
+      if (!state.threads.some((thread) => thread.id === threadId)) return
+      state.activeId = threadId
+      state.view = 'thread'
+      notify(sessionId)
+    }
+
+    function deleteThread(sessionId, threadId) {
+      const state = sessionState(sessionId)
+      const index = state.threads.findIndex((thread) => thread.id === threadId)
+      if (index < 0) return
+      const [thread] = state.threads.splice(index, 1)
+      thread.controller?.abort()
+      if (state.activeId === threadId) {
+        state.activeId = null
+        state.view = 'history'
+      }
+      persist(sessionId)
+      notify(sessionId)
+    }
+
+    /** 新线程：先落标题，再发第一条问题。 */
+    function startThread(sessionId, question) {
+      const state = sessionState(sessionId)
+      const now = Date.now()
+      const thread = {
+        id: newThreadId(),
+        title: titleFrom(question) || question.slice(0, 42),
+        createdAt: now,
+        updatedAt: now,
+        items: [],
+        error: null,
+        meta: null,
+        streaming: false,
+        controller: null
+      }
+      state.threads.unshift(thread)
+      state.threads = state.threads.slice(0, MAX_THREADS)
+      state.activeId = thread.id
+      state.view = 'thread'
+      void askThread(sessionId, thread.id, question)
+      return thread
+    }
+
+    async function ensureRoute(sessionId) {
+      const state = sessionState(sessionId)
+      if (state.route || state.routeLoading) return
+      state.routeLoading = true
+      try {
+        const response = await fetch(
+          `${ROUTE_SESSION}?sessionId=${encodeURIComponent(sessionId)}`,
+          { cache: 'no-store' }
+        )
+        if (response.ok) {
+          const data = await response.json()
+          if (data?.ok && data.provider && data.model) {
+            state.route = { provider: String(data.provider), model: String(data.model) }
+            notify(sessionId)
+          }
+        }
+      } catch {
+        /* 宿主旧版本没有这个接口：静默退回“与主对话同模型” */
+      } finally {
+        state.routeLoading = false
+      }
+    }
+
+    function persistPrefs(sessionId) {
+      const state = sessionState(sessionId)
+      try {
+        window.localStorage.setItem(
+          STORAGE_PREFS + sessionId,
+          JSON.stringify({
+            provider: state.prefs.provider,
+            model: state.prefs.model,
+            reasoningEffort: state.prefs.reasoningEffort
+          })
+        )
+      } catch {
+        /* 存不下不影响本次选择 */
+      }
+    }
+
+    async function ensureCatalog(sessionId) {
+      const state = sessionState(sessionId)
+      if (state.catalog || state.catalogLoading) return
+      state.catalogLoading = true
+      try {
+        const response = await fetch(ROUTE_MODELS, { cache: 'no-store' })
+        if (response.ok) {
+          const data = await response.json()
+          if (data?.ok && Array.isArray(data.providers)) state.catalog = data.providers
+        }
+      } catch {
+        /* 宿主还没重启时静默失败，菜单显示“加载失败” */
+      } finally {
+        state.catalogLoading = false
+        notify(sessionId)
+      }
+    }
+
+    function modelInfoKey(provider, model) {
+      return `${provider}\u0000${model}`
+    }
+
+    async function ensureModelInfo(sessionId, provider, model) {
+      if (!provider || !model) return
+      const state = sessionState(sessionId)
+      const key = modelInfoKey(provider, model)
+      if (state.modelInfo.has(key)) return
+      state.modelInfo.set(key, undefined)
+      try {
+        const response = await fetch(
+          `${ROUTE_MODEL_INFO}?provider=${encodeURIComponent(provider)}&model=${encodeURIComponent(model)}`,
+          { cache: 'no-store' }
+        )
+        if (response.ok) {
+          const data = await response.json()
+          state.modelInfo.set(key, data?.ok ? data.reasoning ?? null : null)
+        } else {
+          state.modelInfo.set(key, null)
+        }
+      } catch {
+        state.modelInfo.set(key, null)
+      }
+      notify(sessionId)
+    }
+
+    function selectModel(sessionId, provider, model) {
+      const state = sessionState(sessionId)
+      state.prefs = { provider, model, reasoningEffort: null }
+      persistPrefs(sessionId)
+      void ensureModelInfo(sessionId, provider, model)
+      notify(sessionId)
+    }
+
+    function selectEffort(sessionId, effortEffort) {
+      const state = sessionState(sessionId)
+      state.prefs = { ...state.prefs, reasoningEffort: effortEffort || null }
+      persistPrefs(sessionId)
+      notify(sessionId)
+    }
+
+    function followMainModel(sessionId) {
+      const state = sessionState(sessionId)
+      state.prefs = { provider: null, model: null, reasoningEffort: null }
+      persistPrefs(sessionId)
+      notify(sessionId)
+    }
+
+    /** 当前实际使用的模型信息（override 优先，否则主对话）。 */
+    function currentModelRoute(state) {
+      if (state.prefs.provider && state.prefs.model) {
+        return { provider: state.prefs.provider, model: state.prefs.model }
+      }
+      return state.route ? { provider: state.route.provider, model: state.route.model } : null
+    }
+
+    function modelDisplayName(state, t) {
+      const route = currentModelRoute(state)
+      if (!route) return t('composer.modelFallback')
+      const group = state.catalog?.find((provider) => provider.id === route.provider)
+      const entry = group?.models?.find((model) => model.id === route.model)
+      return entry?.name || route.model
+    }
+
+    async function askThread(sessionId, threadId, rawQuestion) {
+      const state = sessionState(sessionId)
+      const thread = state.threads.find((value) => value.id === threadId)
+      if (!thread) return
+      const question = String(rawQuestion ?? '').trim()
+      if (!question || thread.streaming) return
+
+      // 本线程自己的历史（不含本轮问题），让追问能接上。
+      const history = thread.items
+        .filter((item) => item.text && item.text.trim())
+        .map((item) => ({ role: item.role, text: item.text }))
+
+      const now = Date.now()
+      const answer = { role: 'assistant', text: '', pending: true, at: now }
+      thread.items.push({ role: 'user', text: question, at: now }, answer)
+      thread.streaming = true
+      thread.error = null
+      thread.meta = null
+      thread.updatedAt = Date.now()
+      thread.activity = null
+      const controller = new AbortController()
+      thread.controller = controller
+      notify(sessionId)
+
+      let lastFlush = 0
+      const flush = (force) => {
+        const now = Date.now()
+        if (!force && now - lastFlush < 40) return
+        lastFlush = now
+        notify(sessionId)
+      }
+
+      try {
+        const response = await fetch(ROUTE_ASK, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            sessionId,
+            question,
+            history,
+            provider: state.prefs.provider,
+            model: state.prefs.model,
+            reasoningEffort: state.prefs.reasoningEffort
+          }),
+          signal: controller.signal
+        })
+        if (!response.ok) {
+          let message = `请求失败（${response.status}）`
+          try {
+            const data = await response.json()
+            if (data?.error) message = String(data.error)
+          } catch {
+            /* 非 JSON 错误体就用状态码 */
+          }
+          throw new Error(message)
+        }
+        if (!response.body) throw new Error('当前浏览器不支持流式响应')
+
+        const reader = response.body.getReader()
+        const decoder = new TextDecoder()
+        let buffer = ''
+        let streamError = null
+
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          let boundary
+          while ((boundary = buffer.indexOf('\n\n')) >= 0) {
+            const frame = buffer.slice(0, boundary)
+            buffer = buffer.slice(boundary + 2)
+            for (const line of frame.split('\n')) {
+              if (!line.startsWith('data:')) continue
+              const payload = line.slice(5).trim()
+              if (!payload) continue
+              let event
+              try {
+                event = JSON.parse(payload)
+              } catch {
+                continue
+              }
+              if (event.type === 'meta') {
+                thread.meta = {
+                  provider: event.provider,
+                  model: event.model,
+                  inherited: event.inherited
+                }
+                if (!state.prefs.provider && event.provider && event.model) {
+                  state.route = { provider: String(event.provider), model: String(event.model) }
+                }
+                notify(sessionId)
+              } else if (event.type === 'delta' && typeof event.text === 'string') {
+                answer.text += event.text
+                flush(false)
+              } else if (event.type === 'tool') {
+                thread.activity = event.phase === 'start'
+                  ? String(event.label || event.name || '')
+                  : null
+                notify(sessionId)
+              } else if (event.type === 'error') {
+                streamError = String(event.message || '模型调用失败')
+              }
+            }
+          }
+          if (streamError) break
+        }
+
+        if (streamError) throw new Error(streamError)
+        if (!answer.text.trim()) throw new Error('模型没有返回内容')
+      } catch (error) {
+        if (controller.signal.aborted) {
+          answer.stopped = true
+        } else {
+          thread.error = String(error?.message ?? error)
+        }
+      } finally {
+        answer.pending = false
+        if (!answer.text.trim() && thread.error) {
+          const index = thread.items.indexOf(answer)
+          if (index >= 0) thread.items.splice(index, 1)
+        }
+        thread.streaming = false
+        thread.controller = null
+        thread.activity = null
+        thread.updatedAt = Date.now()
+        persist(sessionId)
+        flush(true)
+      }
+    }
+
+    function stopThread(sessionId, threadId) {
+      const state = sessionState(sessionId)
+      state.threads.find((thread) => thread.id === threadId)?.controller?.abort()
+    }
+
+    function useSession(sessionId) {
+      const [, bump] = React.useReducer((value) => value + 1, 0)
+      React.useEffect(() => {
+        bump()
+        return subscribe(sessionId, bump)
+      }, [sessionId])
+      return sessionState(sessionId)
+    }
+
+    // ── 轻量文本渲染：只认 ``` 代码块和 `行内代码` ─────────────────────────
+
+    function renderInline(text, keyPrefix) {
+      const pieces = String(text).split('`')
+      return pieces.map((piece, index) =>
+        index % 2 === 1
+          ? h('code', { key: `${keyPrefix}-c${index}`, className: 'dsa-inline-code' }, piece)
+          : h('span', { key: `${keyPrefix}-t${index}` }, piece)
+      )
+    }
+
+    function renderText(text) {
+      const parts = String(text).split('```')
+      return parts.map((part, index) => {
+        if (index % 2 === 1) {
+          const body = part.replace(/^[A-Za-z0-9_+-]*\r?\n/, '')
+          return h(
+            'pre',
+            { key: `code-${index}`, className: 'dsa-code' },
+            h('code', null, body.replace(/\n$/, ''))
+          )
+        }
+        return h(
+          'span',
+          { key: `text-${index}`, className: 'dsa-plain' },
+          renderInline(part, `p${index}`)
+        )
+      })
+    }
+
+    // ── 小图标 ──────────────────────────────────────────────────────────────
+
+    function ChatGlyph({ size = 16 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M2.3 3.4h11.4a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H7.1l-3.2 2.1v-2.1H2.3a1 1 0 0 1-1-1V4.4a1 1 0 0 1 1-1Z',
+          stroke: 'currentColor',
+          strokeWidth: 1.2,
+          strokeLinejoin: 'round'
+        }),
+        h('path', {
+          d: 'M8 5.3c.95 0 1.6.56 1.6 1.38 0 .64-.38 1.02-.9 1.33-.43.26-.58.47-.58.9',
+          stroke: 'currentColor',
+          strokeWidth: 1.2,
+          strokeLinecap: 'round'
+        }),
+        h('circle', { cx: 8, cy: 10.1, r: 0.62, fill: 'currentColor' })
+      )
+    }
+
+    function LockGlyph() {
+      return h(
+        'svg',
+        { width: 12, height: 12, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('rect', { x: 3.4, y: 7, width: 9.2, height: 6.4, rx: 1.6, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M5.6 7V5.4a2.4 2.4 0 0 1 4.8 0V7', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round' }),
+        h('circle', { cx: 8, cy: 10.1, r: 0.8, fill: 'currentColor' })
+      )
+    }
+
+    function TrashGlyph() {
+      return h(
+        'svg',
+        { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M3.2 4.2h9.6M6.2 4.2V3a.8.8 0 0 1 .8-.8h2a.8.8 0 0 1 .8.8v1.2M4.4 4.2l.6 7.6a1.4 1.4 0 0 0 1.4 1.3h3.2a1.4 1.4 0 0 0 1.4-1.3l.6-7.6',
+          stroke: 'currentColor',
+          strokeWidth: 1.2,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round'
+        })
+      )
+    }
+
+    function CopyGlyph() {
+      return h(
+        'svg',
+        { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('rect', { x: 5.4, y: 5.4, width: 7.2, height: 8.2, rx: 1.4, stroke: 'currentColor', strokeWidth: 1.2 }),
+        h('path', { d: 'M10.6 5.4V3.9a1.4 1.4 0 0 0-1.4-1.4H4.8a1.4 1.4 0 0 0-1.4 1.4v5.6a1.4 1.4 0 0 0 1.4 1.4h.6', stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round' })
+      )
+    }
+
+    function CheckGlyph() {
+      return h(
+        'svg',
+        { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', { d: 'm3.3 8.4 3.1 3.1 6.3-6.6', stroke: 'currentColor', strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round' })
+      )
+    }
+
+    function ArrowLeftGlyph() {
+      return h(
+        'svg',
+        { width: 14, height: 14, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M7 12.5 2.5 8 7 3.5M2.8 8h10.4',
+          stroke: 'currentColor',
+          strokeWidth: 1.5,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round'
+        })
+      )
+    }
+
+    function SendGlyph() {
+      return h(
+        'svg',
+        { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', {
+          d: 'M8 12.6V3.4M4.1 7.2 8 3.3l3.9 3.9',
+          stroke: 'currentColor',
+          strokeWidth: 1.7,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round'
+        })
+      )
+    }
+
+    function StopGlyph() {
+      return h(
+        'svg',
+        { width: 12, height: 12, viewBox: '0 0 16 16', 'aria-hidden': true },
+        h('rect', { x: 3, y: 3, width: 10, height: 10, rx: 2.5, fill: 'currentColor' })
+      )
+    }
+
+    // ── 样式 ────────────────────────────────────────────────────────────────
+
+    const CSS = `
+      .dsa-root { display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 1.6; }
+      .dsa-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--dsw-alias-border-l1); }
+      .dsa-head-title { font-size: 13px; font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dsa-head-sub { font-size: 11px; color: var(--dsw-alias-label-secondary); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dsa-head-spacer { flex: 1; }
+      .dsa-count { display: inline-grid; place-items: center; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .dsa-icon-btn { flex: none; display: grid; place-items: center; width: 26px; height: 26px; border: none; border-radius: 7px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; }
+      .dsa-icon-btn:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-new { flex: none; display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 11px; border: none; border-radius: 999px; background: var(--dsw-alias-button-info-fill); color: #fff; font-size: 12px; cursor: pointer; }
+      .dsa-new:hover { background: var(--dsw-alias-button-info-hover); }
+      .dsa-list { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 8px 16px; }
+      .dsa-list::-webkit-scrollbar { width: 8px; }
+      .dsa-list::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l1); border-radius: 999px; }
+      .dsa-item { display: flex; align-items: center; gap: 9px; padding: 8px 9px; border-radius: 9px; cursor: pointer; min-width: 0; }
+      .dsa-item:hover { background: var(--dsw-alias-bg-layer-2); }
+      .dsa-item-icon { flex: none; color: var(--dsw-alias-label-secondary); display: grid; place-items: center; }
+      .dsa-item-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+      .dsa-item-title { font-size: 13px; color: var(--dsw-alias-label-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dsa-item-meta { font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dsa-item-del { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border: none; border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; opacity: 0; padding: 0; }
+      .dsa-item:hover .dsa-item-del, .dsa-item-del:focus-visible { opacity: 1; }
+      .dsa-item-del:hover { background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-state-error-primary); }
+      @media (hover: none) { .dsa-item-del { opacity: .7; } }
+      .dsa-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 28px 18px; text-align: center; }
+      .dsa-empty-icon { color: var(--dsw-alias-brand-primary); opacity: .9; }
+      .dsa-empty-title { font-size: 14px; font-weight: 600; }
+      .dsa-empty-body { color: var(--dsw-alias-label-secondary); max-width: 300px; }
+      .dsa-chips { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 4px; }
+      .dsa-chip { border: 1px solid var(--dsw-alias-border-l1); background: transparent; color: var(--dsw-alias-label-secondary); border-radius: 999px; padding: 5px 11px; font-size: 12px; cursor: pointer; }
+      .dsa-chip:hover { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-scroll { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 14px 12px 10px; display: flex; flex-direction: column; gap: 12px; }
+      .dsa-scroll::-webkit-scrollbar { width: 8px; }
+      .dsa-scroll::-webkit-scrollbar-thumb { background: var(--dsw-alias-border-l1); border-radius: 999px; }
+      .dsa-msg { display: flex; flex-direction: column; max-width: 100%; }
+      .dsa-msg-meta { display: flex; align-items: center; gap: 2px; margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .dsa-msg-meta-assistant { padding-left: 28px; }
+      .dsa-msg-user .dsa-msg-meta { justify-content: flex-end; }
+      .dsa-time { padding: 0 3px; opacity: .8; }
+      .dsa-copy { display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; opacity: 0; transition: opacity .12s ease; }
+      .dsa-msg:hover .dsa-copy, .dsa-copy:focus-visible { opacity: 1; }
+      .dsa-copy:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      @media (hover: none) { .dsa-copy { opacity: .8; } }
+      .dsa-msg-user { align-items: flex-end; }
+      .dsa-bubble { background: var(--dsw-alias-bg-layer-2); border-radius: 13px 13px 5px 13px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; max-width: 92%; }
+      .dsa-answer { display: flex; gap: 8px; align-items: flex-start; }
+      .dsa-answer-mark { flex: none; width: 20px; height: 20px; margin-top: 2px; display: grid; place-items: center; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
+      .dsa-answer-body { min-width: 0; flex: 1; word-break: break-word; }
+      .dsa-plain { white-space: pre-wrap; }
+      .dsa-code { margin: 6px 0; padding: 8px 10px; border-radius: 8px; background: var(--dsw-alias-bg-layer-2); border: 1px solid var(--dsw-alias-border-l1); overflow-x: auto; font-size: 12px; line-height: 1.5; }
+      .dsa-code code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre; }
+      .dsa-inline-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; padding: 1px 4px; border-radius: 4px; background: var(--dsw-alias-bg-layer-2); }
+      .dsa-dots { display: inline-flex; gap: 3px; align-items: center; height: 22px; color: var(--dsw-alias-label-secondary); }
+      .dsa-dots i { width: 4px; height: 4px; border-radius: 999px; background: currentColor; animation: dsa-blink 1.2s infinite ease-in-out; }
+      .dsa-dots i:nth-child(2) { animation-delay: .15s; }
+      .dsa-dots i:nth-child(3) { animation-delay: .3s; }
+      @keyframes dsa-blink { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
+      .dsa-error { flex: none; color: var(--dsw-alias-state-error-primary); font-size: 12px; padding: 0 14px 6px; }
+
+      /* 输入卡片：对齐 DSH 主输入框的圆角胶囊、无边框输入区、蓝色圆形发送键。 */
+      .dsa-card { box-sizing: border-box; position: relative; flex: none; display: flex; flex-direction: column; gap: 6px; margin: 0 12px 12px; padding: 6px; border-radius: var(--dsw-radius-panel, 18px); background: var(--dsw-specific-input-major, var(--dsw-alias-bg-layer-1)); box-shadow: var(--dsw-elevation-soft, 0 1px 2px rgb(0 0 0 / 12%)); }
+      .dsa-card::before { content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l2); pointer-events: none; }
+      .dsa-draft { box-sizing: border-box; display: block; width: 100%; min-height: 38px; max-height: 160px; padding: 8px 10px 0; border: none; outline: none; resize: none; background: transparent; color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-family); font-size: 14px; line-height: 24px; caret-color: var(--dsw-alias-state-business-primary); }
+      .dsa-draft::placeholder { color: var(--dsw-alias-label-caption, var(--dsw-alias-label-secondary)); }
+      .dsa-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 4px 0 4px; }
+      .dsa-row-left, .dsa-row-right { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .dsa-plus { flex: none; display: grid; place-items: center; width: 28px; height: 28px; border: none; border-radius: 999px; background: var(--dsw-specific-selector, var(--dsw-alias-bg-layer-2)); color: var(--dsw-alias-label-primary); cursor: pointer; padding: 0; }
+      .dsa-plus:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover-solid, var(--dsw-alias-bg-layer-2)); }
+      .dsa-plus:disabled { opacity: .45; cursor: default; }
+      .dsa-ro { display: inline-flex; align-items: center; gap: 5px; height: 28px; padding: 0 8px; border-radius: 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; white-space: nowrap; }
+      .dsa-model { min-width: 0; max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); font-size: 12px; padding: 0 4px; }
+      .dsa-send { flex: none; display: grid; place-items: center; width: 34px; height: 34px; border: none; border-radius: 999px; background: var(--dsw-alias-button-info-fill); color: #fff; cursor: pointer; padding: 0; }
+      .dsa-send:hover:not(:disabled) { background: var(--dsw-alias-button-info-hover); }
+      .dsa-send:disabled { opacity: .4; cursor: default; }
+      .dsa-send.dsa-stop { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-send.dsa-stop:hover { background: var(--dsw-alias-border-l1); }
+      .dsa-model-btn { display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 12px; cursor: pointer; padding: 4px 6px; border-radius: 7px; max-width: 190px; min-width: 0; }
+      .dsa-model-btn:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+      .dsa-menu { position: absolute; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: 340px; overflow-y: auto; padding: 6px; background: var(--dsw-alias-bg-overlay); border-radius: 12px; box-shadow: 0 8px 24px rgb(0 0 0 / 28%); z-index: 6; }
+      .dsa-menu::before { content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 0.5px var(--dsw-alias-border-l1); pointer-events: none; }
+      .dsa-menu-title { font-size: 11px; color: var(--dsw-alias-label-secondary); padding: 6px 8px 2px; }
+      .dsa-menu-sub { font-size: 11px; color: var(--dsw-alias-label-secondary); padding: 6px 8px 2px; font-weight: 600; }
+      .dsa-menu-item { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: 7px; cursor: pointer; font-size: 12px; min-width: 0; }
+      .dsa-menu-item:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .dsa-menu-check { width: 12px; flex: none; color: var(--dsw-alias-brand-primary); }
+      .dsa-menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .dsa-menu-hint { flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); font-size: 11px; }
+      .dsa-menu-note { padding: 6px 8px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+      .dsa-menu-sep { height: 1px; margin: 6px 6px; background: var(--dsw-alias-border-l1); }
+      .dsa-activity { display: flex; align-items: center; gap: 6px; padding: 0 16px 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dsa-activity-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--dsw-alias-brand-primary); animation: dsa-blink 1s infinite; }
+    `
+
+    // ── 时间 ────────────────────────────────────────────────────────────────
+
+    function relativeTime(timestamp, t) {
+      const diff = Date.now() - Number(timestamp || 0)
+      const minutes = Math.floor(diff / 60_000)
+      if (minutes < 1) return t('time.justNow')
+      if (minutes < 60) return t('time.minutesAgo', { n: minutes })
+      const hours = Math.floor(minutes / 60)
+      if (hours < 24) return t('time.hoursAgo', { n: hours })
+      const days = Math.floor(hours / 24)
+      if (days < 7) return t('time.daysAgo', { n: days })
+      return new Date(Number(timestamp)).toLocaleDateString()
+    }
+
+    /** 消息时间：当天只显示 HH:MM，跨天补 M/D。 */
+    function formatStamp(at) {
+      const date = new Date(Number(at) || Date.now())
+      if (Number.isNaN(date.getTime())) return ''
+      const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+      const now = new Date()
+      return date.toDateString() === now.toDateString()
+        ? time
+        : `${date.getMonth() + 1}/${date.getDate()} ${time}`
+    }
+
+    /** 消息复制按钮：复制成功短暂变成对勾。 */
+    function CopyButton({ t, text }) {
+      const [copied, setCopied] = React.useState(false)
+      const timer = React.useRef(null)
+      React.useEffect(() => () => {
+        if (timer.current) clearTimeout(timer.current)
+      }, [])
+      const onClick = async () => {
+        try {
+          await navigator.clipboard.writeText(text)
+        } catch {
+          return
+        }
+        setCopied(true)
+        if (timer.current) clearTimeout(timer.current)
+        timer.current = setTimeout(() => setCopied(false), 1200)
+      }
+      return h(
+        'button',
+        {
+          type: 'button',
+          className: 'dsa-copy',
+          title: copied ? t('msg.copied') : t('msg.copy'),
+          'aria-label': copied ? t('msg.copied') : t('msg.copy'),
+          onClick
+        },
+        copied ? h(CheckGlyph) : h(CopyGlyph)
+      )
+    }
+
+    // ── 历史列表 ────────────────────────────────────────────────────────────
+
+    function HistoryView({ t, state, onOpen, onNew, onDelete }) {
+      const threads = state.threads.slice().sort((a, b) => b.updatedAt - a.updatedAt)
+
+      const head = h(
+        'div',
+        { className: 'dsa-head' },
+        h('span', { className: 'dsa-head-title' }, t('history.title')),
+        threads.length > 0 ? h('span', { className: 'dsa-count' }, threads.length) : null,
+        h('span', { className: 'dsa-head-spacer' }),
+        h(
+          'button',
+          { type: 'button', className: 'dsa-new', onClick: onNew },
+          h(PlusGlyph, { size: 12 }),
+          t('history.new')
+        )
+      )
+
+      if (threads.length === 0) {
+        return h(
+          'div',
+          { className: 'dsa-root' },
+          h('style', null, CSS),
+          head,
+          h(
+            'div',
+            { className: 'dsa-empty' },
+            h('span', { className: 'dsa-empty-icon' }, h(ChatGlyph, { size: 32 })),
+            h('div', { className: 'dsa-empty-title' }, t('history.empty.title')),
+            h('div', { className: 'dsa-empty-body' }, t('history.empty.body')),
+            h(
+              'button',
+              { type: 'button', className: 'dsa-new', onClick: onNew, style: { marginTop: 4 } },
+              h(PlusGlyph, { size: 12 }),
+              t('history.empty.action')
+            )
+          )
+        )
+      }
+
+      return h(
+        'div',
+        { className: 'dsa-root' },
+        h('style', null, CSS),
+        head,
+        h(
+          'div',
+          { className: 'dsa-list' },
+          threads.map((thread) =>
+            h(
+              'div',
+              {
+                key: thread.id,
+                className: 'dsa-item',
+                role: 'button',
+                tabIndex: 0,
+                onClick: () => onOpen(thread.id),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter' || event.key === ' ') {
+                    event.preventDefault()
+                    onOpen(thread.id)
+                  }
+                }
+              },
+              h('span', { className: 'dsa-item-icon' }, h(ChatGlyph, { size: 15 })),
+              h(
+                'span',
+                { className: 'dsa-item-main' },
+                h('span', { className: 'dsa-item-title' }, thread.title || t('thread.newTitle')),
+                h(
+                  'span',
+                  { className: 'dsa-item-meta' },
+                  thread.streaming ? t('history.streaming') : relativeTime(thread.updatedAt, t)
+                )
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsa-item-del',
+                  title: t('history.delete'),
+                  'aria-label': t('history.delete'),
+                  onClick: (event) => {
+                    event.stopPropagation()
+                    onDelete(thread.id)
+                  },
+                  onKeyDown: (event) => event.stopPropagation()
+                },
+                h(TrashGlyph)
+              )
+            )
+          )
+        )
+      )
+    }
+
+    function PlusGlyph({ size = 14 }) {
+      return h(
+        'svg',
+        { width: size, height: size, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', { d: 'M8 3.2v9.6M3.2 8h9.6', stroke: 'currentColor', strokeWidth: 1.5, strokeLinecap: 'round' })
+      )
+    }
+
+    // ── 输入卡片（DSH 主输入框样式）─────────────────────────────────────────
+
+    function ChevronDownGlyph() {
+      return h(
+        'svg',
+        { width: 10, height: 10, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true },
+        h('path', { d: 'm4 6 4 4 4-4', stroke: 'currentColor', strokeWidth: 1.4, strokeLinecap: 'round', strokeLinejoin: 'round' })
+      )
+    }
+
+    function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, activity, visible }) {
+      const inputRef = React.useRef(null)
+      const menuRef = React.useRef(null)
+      const modelBtnRef = React.useRef(null)
+      const [menuOpen, setMenuOpen] = React.useState(false)
+
+      const route = currentModelRoute(state)
+      const label = modelDisplayName(state, t)
+      const infoKey = route ? modelInfoKey(route.provider, route.model) : null
+      const info = infoKey ? state.modelInfo.get(infoKey) : undefined
+      const efforts = info && info.reasoning && Array.isArray(info.reasoning.efforts)
+        ? info.reasoning.efforts
+        : []
+      const effort = state.prefs.reasoningEffort
+
+      React.useEffect(() => {
+        const node = inputRef.current
+        if (!node) return
+        node.style.height = 'auto'
+        node.style.height = `${Math.min(node.scrollHeight, 160)}px`
+      }, [draft])
+
+      React.useEffect(() => {
+        if (!streaming && visible !== false) inputRef.current?.focus()
+      }, [streaming, visible])
+
+      React.useEffect(() => {
+        if (!menuOpen) return undefined
+        const onPointerDown = (event) => {
+          if (modelBtnRef.current && modelBtnRef.current.contains(event.target)) return
+          if (menuRef.current && !menuRef.current.contains(event.target)) setMenuOpen(false)
+        }
+        document.addEventListener('pointerdown', onPointerDown)
+        return () => document.removeEventListener('pointerdown', onPointerDown)
+      }, [menuOpen])
+
+      const openMenu = () => {
+        const next = !menuOpen
+        setMenuOpen(next)
+        if (next) {
+          void ensureCatalog(sessionId)
+          if (route) void ensureModelInfo(sessionId, route.provider, route.model)
+        }
+      }
+
+      const onKeyDown = (event) => {
+        if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent?.isComposing) {
+          event.preventDefault()
+          if (!streaming && canSend) onSend()
+        }
+      }
+
+      const check = (active) => h('span', { className: 'dsa-menu-check' }, active ? '✓' : '')
+      const menuItems = []
+      menuItems.push(h('div', { key: 'title-model', className: 'dsa-menu-title' }, t('menu.model')))
+      menuItems.push(
+        h(
+          'div',
+          {
+            key: 'follow',
+            className: 'dsa-menu-item',
+            onClick: () => {
+              followMainModel(sessionId)
+              setMenuOpen(false)
+            }
+          },
+          check(!state.prefs.provider),
+          h('span', { className: 'dsa-menu-label' }, t('menu.follow')),
+          state.route?.model ? h('span', { className: 'dsa-menu-hint' }, state.route.model) : null
+        )
+      )
+
+      if (state.catalog) {
+        for (const provider of state.catalog) {
+          if (!provider.models || provider.models.length === 0) continue
+          menuItems.push(
+            h('div', { key: `provider-${provider.id}`, className: 'dsa-menu-sub' }, provider.name || provider.id)
+          )
+          for (const model of provider.models) {
+            const active = state.prefs.provider === provider.id && state.prefs.model === model.id
+            menuItems.push(
+              h(
+                'div',
+                {
+                  key: `model-${provider.id}-${model.id}`,
+                  className: 'dsa-menu-item',
+                  onClick: () => {
+                    selectModel(sessionId, provider.id, model.id)
+                    setMenuOpen(false)
+                  }
+                },
+                check(active),
+                h('span', { className: 'dsa-menu-label' }, model.name || model.id)
+              )
+            )
+          }
+        }
+      } else {
+        menuItems.push(
+          h('div', { key: 'catalog-note', className: 'dsa-menu-note' }, state.catalogLoading ? t('menu.loading') : t('menu.failed'))
+        )
+      }
+
+      menuItems.push(h('div', { key: 'sep', className: 'dsa-menu-sep' }))
+      menuItems.push(h('div', { key: 'title-effort', className: 'dsa-menu-title' }, t('menu.effort')))
+      if (!route) {
+        menuItems.push(h('div', { key: 'no-route', className: 'dsa-menu-note' }, t('menu.noRoute')))
+      } else if (info === undefined) {
+        menuItems.push(h('div', { key: 'effort-loading', className: 'dsa-menu-note' }, t('menu.loading')))
+      } else {
+        menuItems.push(
+          h(
+            'div',
+            {
+              key: 'effort-default',
+              className: 'dsa-menu-item',
+              onClick: () => {
+                selectEffort(sessionId, null)
+                setMenuOpen(false)
+              }
+            },
+            check(!effort),
+            h('span', { className: 'dsa-menu-label' }, t('menu.effortDefault'))
+          )
+        )
+        for (const item of efforts) {
+          menuItems.push(
+            h(
+              'div',
+              {
+                key: `effort-${item.id}`,
+                className: 'dsa-menu-item',
+                onClick: () => {
+                  selectEffort(sessionId, item.id)
+                  setMenuOpen(false)
+                }
+              },
+              check(effort === item.id),
+              h('span', { className: 'dsa-menu-label' }, item.name || item.id),
+              item.description ? h('span', { className: 'dsa-menu-hint' }, item.description) : null
+            )
+          )
+        }
+        if (efforts.length === 0) {
+          menuItems.push(h('div', { key: 'no-effort', className: 'dsa-menu-note' }, t('menu.noEffort')))
+        }
+      }
+
+      const menu = menuOpen
+        ? h('div', { className: 'dsa-menu', ref: menuRef, role: 'menu' }, menuItems)
+        : null
+
+      return h(
+        React.Fragment,
+        null,
+        activity
+          ? h('div', { className: 'dsa-activity' }, h('span', { className: 'dsa-activity-dot' }), activity)
+          : null,
+        h(
+          'div',
+          { className: 'dsa-card' },
+          menu,
+          h('textarea', {
+            ref: inputRef,
+            className: 'dsa-draft',
+            rows: 1,
+            value: draft,
+            placeholder: t('composer.placeholder'),
+            spellCheck: false,
+            autoComplete: 'off',
+            onChange: (event) => setDraft(event.target.value),
+            onKeyDown
+          }),
+          h(
+            'div',
+            { className: 'dsa-row' },
+            h(
+              'div',
+              { className: 'dsa-row-left' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dsa-plus',
+                  title: t('composer.new'),
+                  'aria-label': t('composer.new'),
+                  onClick: onNew
+                },
+                h(PlusGlyph, { size: 14 })
+              ),
+              h(
+                'span',
+                { className: 'dsa-ro', title: t('composer.readonly.tooltip') },
+                h(LockGlyph),
+                t('composer.readonly')
+              )
+            ),
+            h(
+              'div',
+              { className: 'dsa-row-right' },
+              h(
+                'button',
+                {
+                  ref: modelBtnRef,
+                  type: 'button',
+                  className: 'dsa-model-btn',
+                  title: t('menu.model'),
+                  'aria-haspopup': 'menu',
+                  'aria-expanded': menuOpen,
+                  onClick: openMenu
+                },
+                h('span', { className: 'dsa-model' }, label),
+                h(ChevronDownGlyph)
+              ),
+              streaming
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsa-send dsa-stop',
+                      title: t('composer.stop'),
+                      'aria-label': t('composer.stop'),
+                      onClick: onStop
+                    },
+                    h(StopGlyph)
+                  )
+                : h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsa-send',
+                      title: t('composer.send'),
+                      'aria-label': t('composer.send'),
+                      disabled: !canSend,
+                      onClick: onSend
+                    },
+                    h(SendGlyph)
+                  )
+            )
+          )
+        )
+      )
+    }
+
+    // ── 线程视图 ────────────────────────────────────────────────────────────
+
+    function ThreadView({ t, state, sessionId, thread, onBack, onDelete, onNew, visible }) {
+      const [draft, setDraft] = React.useState('')
+      const scrollRef = React.useRef(null)
+      const stickRef = React.useRef(true)
+      const threadId = thread?.id ?? ''
+
+      React.useEffect(() => {
+        setDraft('')
+        stickRef.current = true
+      }, [threadId])
+
+      React.useEffect(() => {
+        const node = scrollRef.current
+        if (!node || !stickRef.current) return
+        node.scrollTop = node.scrollHeight
+      }, [thread?.items.length, thread?.streaming, thread?.items[thread?.items.length - 1]?.text])
+
+      const onScroll = () => {
+        const node = scrollRef.current
+        if (!node) return
+        stickRef.current = node.scrollHeight - node.scrollTop - node.clientHeight < 80
+      }
+
+      const send = (text) => {
+        const value = String(text ?? draft)
+        if (!value.trim() || thread?.streaming) return
+        setDraft('')
+        if (thread) {
+          void askThread(sessionId, thread.id, value)
+        } else {
+          startThread(sessionId, value)
+        }
+      }
+
+      const handleNew = () => {
+        setDraft('')
+        onNew()
+      }
+
+      const inherited = thread?.meta?.inherited
+      const subtitle = inherited
+        ? t('thread.inherited', { count: inherited })
+        : t('thread.context')
+
+      const head = h(
+        'div',
+        { className: 'dsa-head' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsa-icon-btn',
+            title: t('thread.back'),
+            'aria-label': t('thread.back'),
+            onClick: onBack
+          },
+          h(ArrowLeftGlyph)
+        ),
+        h(
+          'span',
+          { style: { display: 'flex', flexDirection: 'column', minWidth: 0, gap: 0 } },
+          h('span', { className: 'dsa-head-title' }, thread?.title || t('thread.newTitle')),
+          h('span', { className: 'dsa-head-sub' }, subtitle)
+        ),
+        h('span', { className: 'dsa-head-spacer' }),
+        thread
+          ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'dsa-icon-btn',
+                title: t('thread.delete'),
+                'aria-label': t('thread.delete'),
+                onClick: () => onDelete(thread.id)
+              },
+              h(TrashGlyph)
+            )
+          : null
+      )
+
+      const items = thread?.items ?? []
+      const body =
+        items.length === 0
+          ? h(
+              'div',
+              { className: 'dsa-empty' },
+              h('span', { className: 'dsa-empty-icon' }, h(ChatGlyph, { size: 32 })),
+              h('div', { className: 'dsa-empty-title' }, t('thread.empty.title')),
+              h('div', { className: 'dsa-empty-body' }, t('thread.empty.body')),
+              h(
+                'div',
+                { className: 'dsa-chips' },
+                h(
+                  'button',
+                  { type: 'button', className: 'dsa-chip', onClick: () => send(t('thread.example1')) },
+                  t('thread.example1')
+                ),
+                h(
+                  'button',
+                  { type: 'button', className: 'dsa-chip', onClick: () => send(t('thread.example2')) },
+                  t('thread.example2')
+                )
+              )
+            )
+          : h(
+              'div',
+              { className: 'dsa-scroll', ref: scrollRef, onScroll },
+              items.map((item, index) => {
+                if (item.role === 'user') {
+                  return h(
+                    'div',
+                    { className: 'dsa-msg dsa-msg-user', key: `u-${index}` },
+                    h('div', { className: 'dsa-bubble' }, item.text),
+                    h(
+                      'div',
+                      { className: 'dsa-msg-meta' },
+                      h('span', { className: 'dsa-time' }, formatStamp(item.at)),
+                      h(CopyButton, { t, text: item.text })
+                    )
+                  )
+                }
+                return h(
+                  'div',
+                  { className: 'dsa-msg', key: `a-${index}` },
+                  h(
+                    'div',
+                    { className: 'dsa-answer' },
+                    h(
+                      'span',
+                      { className: 'dsa-answer-mark', 'aria-hidden': true },
+                      h(ChatGlyph, { size: 12 })
+                    ),
+                    h(
+                      'div',
+                      { className: 'dsa-answer-body' },
+                      item.text
+                        ? renderText(item.text)
+                        : item.pending
+                          ? h('span', { className: 'dsa-dots' }, h('i'), h('i'), h('i'))
+                          : item.stopped
+                            ? t('status.stopped')
+                            : null,
+                      item.pending && item.text
+                        ? h('span', { className: 'dsa-dots', style: { marginLeft: 6 } }, h('i'), h('i'), h('i'))
+                        : null
+                    )
+                  ),
+                  h(
+                    'div',
+                    { className: 'dsa-msg-meta dsa-msg-meta-assistant' },
+                    h('span', { className: 'dsa-time' }, formatStamp(item.at)),
+                    item.text ? h(CopyButton, { t, text: item.text }) : null
+                  )
+                )
+              })
+            )
+
+      return h(
+        'div',
+        { className: 'dsa-root' },
+        h('style', null, CSS),
+        head,
+        body,
+        thread?.error
+          ? h('div', { className: 'dsa-error', role: 'alert' }, `${t('error.label')}: ${thread.error}`)
+          : null,
+        h(Composer, {
+          t,
+          state,
+          sessionId,
+          draft,
+          setDraft,
+          onSend: () => send(),
+          onStop: () => thread && stopThread(sessionId, thread.id),
+          onNew: handleNew,
+          streaming: Boolean(thread?.streaming),
+          canSend: Boolean(draft.trim()),
+          activity: thread?.activity,
+          visible
+        })
+      )
+    }
+
+    // ── 页签 ────────────────────────────────────────────────────────────────
+
+    function SideAskTab({ sessionId, t, useTabInfo }) {
+      const info = useTabInfo()
+      const visible = info?.tab?.visible ?? true
+      const state = useSession(sessionId)
+      const activeThread = state.activeId
+        ? state.threads.find((thread) => thread.id === state.activeId)
+        : undefined
+
+      React.useEffect(() => {
+        void ensureRoute(sessionId)
+      }, [sessionId])
+
+      // 每次真正挂载（关掉页签再打开、刷新后）都先回到历史列表。
+      React.useEffect(() => {
+        showHistory(sessionId)
+      }, [sessionId])
+
+      const view = state.view === 'thread' && (state.activeId === null || activeThread !== undefined)
+        ? 'thread'
+        : 'history'
+
+      if (view === 'history') {
+        return h(HistoryView, {
+          t,
+          state,
+          onOpen: (id) => openThread(sessionId, id),
+          onNew: () => newThreadView(sessionId),
+          onDelete: (id) => deleteThread(sessionId, id)
+        })
+      }
+
+      return h(ThreadView, {
+        t,
+        state,
+        sessionId,
+        thread: activeThread ?? null,
+        onBack: () => showHistory(sessionId),
+        onDelete: (id) => deleteThread(sessionId, id),
+        onNew: () => newThreadView(sessionId),
+        visible
+      })
+    }
+
+    // ── 输入框旁的入口按钮 ──────────────────────────────────────────────────
+
+    function SideAskButton({ t, open }) {
+      const [hover, setHover] = React.useState(false)
+      return h(
+        'button',
+        {
+          type: 'button',
+          title: t('open.tooltip'),
+          'aria-label': t('open.label'),
+          onClick: open,
+          onMouseDown: (event) => event.preventDefault(),
+          onMouseEnter: () => setHover(true),
+          onMouseLeave: () => setHover(false),
+          style: {
+            display: 'grid',
+            placeItems: 'center',
+            flex: 'none',
+            width: 28,
+            height: 28,
+            padding: 0,
+            border: 'none',
+            borderRadius: 999,
+            cursor: 'pointer',
+            background: hover ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+            color: hover ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)'
+          }
+        },
+        h(ChatGlyph, { size: 16 })
+      )
+    }
+
+    // ── 客户端插件 ──────────────────────────────────────────────────────────
+
+    return {
+      inject: ['slots', 'locale', 'sidebarRight', 'sidebarRightTabs'],
+      apply(ctx) {
+        ctx.effect(() => ctx.locale.register(NS, { zh: ZH, en: EN }), 'dsh-side-ask: 文案')
+        const t = ctx.locale.bind(NS)
+
+        ctx.effect(
+          () =>
+            ctx.sidebarRightTabs.register({
+              id: TAB_ID,
+              kind: KIND,
+              keepMounted: true,
+              title: () => t('tab.title'),
+              guide: [
+                {
+                  id: 'sideask',
+                  order: 40,
+                  title: () => t('guide.title'),
+                  description: () => t('guide.description'),
+                  icon: ChatGlyph
+                }
+              ]
+            }),
+          'dsh-side-ask: 右侧边栏页签类型'
+        )
+
+        ctx.effect(
+          () =>
+            ctx.slots.inject('sidebar.right.pane.tab', () =>
+              ctx.slots.register({ name: 'sidebar.right.pane.tab', key: TAB_ID, locale: NS }, SideAskTab)
+            ),
+          'dsh-side-ask: 右侧边栏页签主体'
+        )
+
+        ctx.effect(
+          () =>
+            ctx.slots.inject('conversation.input.right', () =>
+              ctx.slots.register(
+                {
+                  name: 'conversation.input.right',
+                  id: TAB_ID,
+                  order: 20,
+                  locale: NS,
+                  inject: (sessionId) => ({
+                    open: () => {
+                      // 先回到历史列表，再展开侧栏：对上“点侧边提问先看历史”。
+                      showHistory(sessionId)
+                      ctx.sidebarRight.openTab(KIND)
+                    }
+                  })
+                },
+                SideAskButton
+              )
+            ),
+          'dsh-side-ask: 输入框入口'
+        )
+      }
+    }
+  }
+})

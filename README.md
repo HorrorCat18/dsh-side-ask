@@ -1,0 +1,83 @@
+# 侧边提问 · dsh-side-ask
+
+右侧边栏的「侧边提问」页签：点开后先看历史提问列表，再新建或继续一条；回答读取主对话上下文，但不写入、不打断主对话。输入卡片按 DSH 主输入框的样式做（圆角卡片、无边框输入区、只读标识、模型名、蓝色圆形发送键）。
+
+## 用法
+
+1. 刷新一次页面（插件装好后浏览器半边需要重新加载）。
+2. 点输入框右侧的「侧边提问」气泡按钮，或从右侧边栏 `+` 指南页选「侧边提问」。
+3. 页签首先显示历史列表：点一条继续追问，鼠标悬停可删除；点「新提问」开一条空白线程。
+4. Enter 发送、Shift+Enter 换行；回答流式显示，可停止；输入卡片左下 `+` 也是「新提问」。
+5. 每条问题和回答下方显示时间（当天 `HH:MM`，跨天 `M/D HH:MM`）；鼠标悬停消息出现复制按钮，复制成功短暂变成对勾。
+6. 输入卡片右下角可切换**模型**和**思考等级**：默认跟随主对话；切换后只影响这条侧边提问，并记住在本会话里。思考等级按所选模型实际支持的档位列出（模型不支持时只显示「模型默认」）。
+
+> 改宿主 `index.js` 后需要重启 `dsh web` 才生效；只改 `client.js` 刷新页面即可。
+
+## 历史与存储
+
+- 每条侧边提问是一个独立线程，标题由第一条问题自动截取；按最近更新排序。
+- 存在浏览器 `localStorage` 的 `dsh.side-ask.threads.v2.<sessionId>`，按主对话 SessionId 隔离；旧版单线程键 `dsh.side-ask.thread.v1.*` 会自动迁移成一条历史。
+- 刷新页面后默认回到历史列表；侧边提问的问答不写入 Session 日志，也不出现在主对话里。
+
+## 只读工具
+
+侧边提问可以调用三个只读工具：
+
+- `read`：读工作区内的 UTF-8 文本文件，返回带行号的片段；
+- `grep`：在工作区内按正则搜索，返回 `路径:行号: 内容`；
+- `glob`：按 glob 列出工作区文件。
+
+工具由宿主 `index.js` 直接实现（`runReadTool` / `runGrepTool` / `runGlobTool`），只读 `ctx.fs`，并用 `fs.contains()` 把路径限制在当前 Session 的工作区内；没有写文件、删除、执行命令的能力。工具调用进度会以「读取 xxx / 搜索 xxx」的形式显示在输入卡片上方。
+
+## 上下文从哪来
+
+宿主半边在每次提问时调用 `session.deriveMessages()`，取主对话的 user / assistant / tool 消息：
+
+- 丢掉 system / developer 消息与推理块，避免把主 Agent 的工具权限带进侧边提问；
+- 工具结果截断到 2500 字符、普通文本 8000 字符，整体控制在 12 万字符内（超出留最近消息）；
+- 自动修剪工具调用配对（开头孤立结果、结尾未完成的 tool-call、无主的结果）；
+- 侧边提问使用独立的系统提示：明确没有工具权限、不接管主对话；
+- 模型沿用主对话最近一次请求的 `provider/model`，读不到时退回默认模型。
+
+侧边提问不 `append` 任何 Session 事件，所以主对话日志、主 Agent 的下一步都不受影响。
+
+## 接口
+
+`POST /dsh-side-ask/rpc/ask`，请求体：
+
+```json
+{ "sessionId": "session-…", "question": "…", "history": [{ "role": "user", "text": "…" }] }
+```
+
+响应为 SSE（`text/event-stream`），事件类型：
+
+```json
+{"type":"meta","provider":"deepseek-official","model":"deepseek-flash","inherited":12}
+{"type":"delta","text":"…"}
+{"type":"done"}
+{"type":"error","message":"…"}
+```
+
+`GET /dsh-side-ask/rpc/session?sessionId=…` 只读返回 `{ provider, model }`，供输入卡片右下角显示主对话当前模型；宿主旧版本没有这个接口时，前端退回「与主对话同模型」。
+
+`GET /dsh-side-ask/rpc/models` 返回可选的 `{ providers: [{ id, name, models: [{ id, name }] }] }`。
+
+`GET /dsh-side-ask/rpc/model?provider=…&model=…` 返回该模型的 `reasoning.efforts`（思考等级）与上下文信息；模型不支持思考等级时 `reasoning` 为 `null`。
+
+## 文件
+
+| 文件 | 作用 |
+| --- | --- |
+| `index.js` | 宿主：读主对话日志、拼上下文、调 `ctx.llm.stream`、SSE、会话模型查询 |
+| `client.js` | 浏览器：历史列表 / 线程页、DSH 样式输入卡片、流式渲染 |
+| `cordis.patch.yml` | bundle 插入行 |
+| `locale/*.json` | 插件管理器的标题与描述 |
+| `icon.svg` | 插件图标 |
+
+
+## 开发
+
+- 只改 `client.js`：刷新页面即可。
+- 改 `index.js`：在插件管理器里关闭再开启 `dsh-side-ask`（或重启 `dsh web`）。
+- 语法检查：`npm run check`。
+- 发布步骤见 [PUBLISHING.md](PUBLISHING.md)。

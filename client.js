@@ -951,14 +951,14 @@ window.__ModuleLoader__.load({
       .dsa-msg { display: flex; flex-direction: column; max-width: 100%; }
       .dsa-msg-meta { display: flex; align-items: center; gap: 6px; margin-top: 2px; color: var(--dsw-alias-label-secondary); font-size: 11px; }
       .dsa-msg-meta-assistant { padding-left: 28px; }
-      .dsa-time { margin-left: auto; padding: 0 3px; opacity: .8; }
+      .dsa-time { padding: 0 3px; opacity: .8; }
       .dsa-copy { display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; opacity: .75; transition: opacity .12s ease, background-color .12s ease; }
       .dsa-msg:hover .dsa-copy, .dsa-copy:focus-visible { opacity: 1; }
       .dsa-copy:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-usage { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 16px; white-space: nowrap; }
       @media (hover: none) { .dsa-copy { opacity: .9; } }
       .dsa-msg-user { align-items: flex-end; }
-      .dsa-msg-user .dsa-msg-meta { width: 100%; }
+      .dsa-msg-user .dsa-msg-meta { width: 100%; justify-content: flex-end; }
       .dsa-bubble { background: var(--dsw-alias-bg-layer-2); border-radius: 13px 13px 5px 13px; padding: 8px 12px; white-space: pre-wrap; word-break: break-word; max-width: 92%; }
       .dsa-bubble .dsa-quote { padding: 0; margin-bottom: 6px; }
       .dsa-quote { display: flex; align-items: flex-start; gap: 6px; padding: 8px 10px 0 12px; color: var(--dsw-alias-state-business-primary); font-size: 13px; line-height: 20px; }

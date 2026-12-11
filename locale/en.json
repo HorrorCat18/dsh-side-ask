@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Side ask",
-    "description": "A sidebar for side questions and background jobs: answers inherit the chat, read-only tools, model/effort control, job logs and stop reasons."
+    "description": "A sidebar for side questions and background jobs: answers inherit the chat, read-only tools, model/effort control; cached job titles and adjustable token caps."
   }
 }

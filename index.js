@@ -310,6 +310,7 @@ function resolveRoute(ctx, session) {
 // ── 只读工具（read / grep / glob）────────────────────────────────────────
 
 const MAX_TOOL_ROUNDS = 5
+const MAX_TOOL_CALLS = 10
 const TOOL_OUTPUT_LIMIT = 24_000
 const MAX_WALK_FILES = 4_000
 const IGNORED_DIRS = new Set([
@@ -1126,6 +1127,8 @@ async function handleAsk(ctx, req, res) {
   let usageSeen = false
   let lastFinish = null
   let toolCallCount = 0
+  let truncated = false
+  let tokenHit = false
   const usageTotals = {
     inputTokens: 0,
     outputTokens: 0,
@@ -1181,20 +1184,24 @@ async function handleAsk(ctx, req, res) {
             })
             finished = true
           } else if (finish?.kind === 'max-tokens') {
-            sseWrite(res, {
-              type: 'error',
-              message: '模型在思考时用完输出上限（max-tokens），没有给出完整回答。可以换一个模型，或调高设置里的输出上限。'
-            })
-            finished = true
+            if (!allowTools && emittedText) {
+              // 最终回答已经吐了一部分：保留它，别用错误把已有内容盖掉。
+              truncated = true
+              finished = true
+            } else {
+              // 工具轮/没文字：停止工具循环，交给下面的“纯回答 + 最小兜底”。
+              tokenHit = true
+            }
           }
         }
       }
 
-      if (finished) break
+      if (finished || tokenHit) break
       if (!allowTools) break
       const usableCalls = [...calls.values()].filter((call) => call.name)
       if (usableCalls.length === 0) break
       toolCallCount += usableCalls.length
+      if (toolCallCount >= MAX_TOOL_CALLS) break
 
       const text = textParts.join('')
       const assistantContent = []
@@ -1321,7 +1328,9 @@ async function handleAsk(ctx, req, res) {
 
     if (usageSeen) sseWrite(res, { type: 'usage', usage: usageTotals })
 
-    if (!finished) {
+    if (truncated) {
+      sseWrite(res, { type: 'done', truncated: true })
+    } else if (!finished) {
       if (emittedText) sseWrite(res, { type: 'done' })
       else {
         const details = [
@@ -1333,7 +1342,9 @@ async function handleAsk(ctx, req, res) {
         ].join('；')
         sseWrite(res, {
           type: 'error',
-          message: `模型没有给出文字回答（${details}）。这不一定是 token 上限；如果输出/推理 tokens 接近上限，可换一个模型或调高设置里的上限。`
+          message: lastFinish?.kind === 'max-tokens'
+            ? `模型在思考时用完输出上限（max-tokens；${details}）。这次没有拿到文字；可以换一个模型，或调高设置里的输出上限后重试。`
+            : `模型没有给出文字回答（${details}）。这不一定是 token 上限；如果输出/推理 tokens 接近上限，可换一个模型或调高设置里的上限。`
         })
       }
     }

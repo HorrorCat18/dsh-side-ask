@@ -171,6 +171,7 @@ window.__ModuleLoader__.load({
       'depth.quick.hint': '直接回答，适合起名/简单问题',
       'depth.normal.hint': '不额外注入提示',
       'depth.careful.hint': '多检查上下文与逻辑',
+      'msg.truncated': '回答达到输出上限，以上是已生成的部分。',
       'msg.usage': '用量 {total}',
       'msg.usage.title': '输入 {input} · 输出 {output}',
       'select.quote': '引用文本',
@@ -285,6 +286,7 @@ window.__ModuleLoader__.load({
       'depth.quick.hint': 'Answer directly; good for naming and simple questions',
       'depth.normal.hint': 'No extra prompt',
       'depth.careful.hint': 'Re-check context and logic',
+      'msg.truncated': 'The answer hit the output limit; this is the partial response.',
       'msg.usage': 'Usage {total}',
       'msg.usage.title': 'Input {input} · output {output}',
       'select.quote': 'Quote',
@@ -776,6 +778,7 @@ window.__ModuleLoader__.load({
       )
       thread.streaming = true
       thread.error = null
+      thread.truncated = false
       thread.meta = null
       thread.updatedAt = Date.now()
       thread.activity = null
@@ -866,6 +869,8 @@ window.__ModuleLoader__.load({
                 notify(sessionId)
               } else if (event.type === 'error') {
                 streamError = String(event.message || '模型调用失败')
+              } else if (event.type === 'done' && event.truncated) {
+                thread.truncated = true
               }
             }
           }
@@ -1263,6 +1268,7 @@ window.__ModuleLoader__.load({
       .dsa-dots i:nth-child(2) { animation-delay: .15s; }
       .dsa-dots i:nth-child(3) { animation-delay: .3s; }
       @keyframes dsa-blink { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
+      .dsa-truncated { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
       .dsa-error { flex: none; color: var(--dsw-alias-state-error-primary); font-size: 12px; padding: 0 14px 6px; }
 
       /* 输入卡片：对齐 DSH 主输入框的圆角胶囊、无边框输入区、蓝色圆形发送键。 */
@@ -2200,7 +2206,9 @@ window.__ModuleLoader__.load({
         body,
         thread?.error
           ? h('div', { className: 'dsa-error', role: 'alert' }, `${t('error.label')}: ${thread.error}`)
-          : null,
+          : thread.truncated
+            ? h('div', { className: 'dsa-truncated' }, t('msg.truncated'))
+            : null,
         h(Composer, {
           t,
           state,

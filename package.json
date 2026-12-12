@@ -1,6 +1,6 @@
 {
   "name": "dsh-side-ask",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "description": "侧问：在右侧边栏就当前主对话提问，回答继承主对话上下文且不打断主对话。",
   "type": "module",
   "main": "index.js",

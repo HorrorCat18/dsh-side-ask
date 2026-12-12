@@ -155,23 +155,24 @@ function roughCost(row) {
  * 把一条 Session 消息变成请求消息：丢掉 system/developer 和推理块，
  * 保留文本、工具调用与工具结果（长文本截断）；图片只留占位符。
  */
-function normalizeMessage(message) {
+function normalizeMessage(message, options = {}) {
   const role = message?.role
   if (role !== 'user' && role !== 'assistant' && role !== 'tool') return null
   const blocks = Array.isArray(message.content) ? message.content : []
+  const full = options.full === true
   const limit = role === 'tool' ? TOOL_TEXT_LIMIT : MESSAGE_TEXT_LIMIT
   const content = []
   for (const block of blocks) {
     switch (block?.type) {
       case 'text':
-        if (block.text) content.push({ type: 'text', text: clip(block.text, limit) })
+        if (block.text) content.push({ type: 'text', text: full ? block.text : clip(block.text, limit) })
         break
       case 'tool-call':
         content.push({
           type: 'tool-call',
           id: block.id,
           name: block.name,
-          arguments: clip(block.arguments, 1_500)
+          arguments: full ? block.arguments : clip(block.arguments, 1_500)
         })
         break
       case 'image':
@@ -254,6 +255,15 @@ function sanitizeToolPairs(rows) {
 }
 
 /** 取主对话最近的上下文，控制在字符预算内。 */
+function buildFullContext(session) {
+  const rows = []
+  for (const message of session.deriveMessages()) {
+    const row = normalizeMessage(message, { full: true })
+    if (row) rows.push(row)
+  }
+  return sanitizeToolPairs(rows)
+}
+
 function buildContext(session, budget) {
   const rows = []
   for (const message of session.deriveMessages()) {
@@ -1221,7 +1231,7 @@ async function handleAsk(ctx, req, res) {
   let context
   let messages
   try {
-    context = buildContext(session, MAX_CONTEXT_CHARS)
+    context = buildFullContext(session)
     messages = [
       ...context,
       ...buildSideHistory(body?.history, route),

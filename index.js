@@ -1250,7 +1250,7 @@ async function handleAsk(ctx, req, res) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: `${systemPrompt}\n这次请直接用文字回答用户，不要再调用任何工具。`,
+        system: '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具；信息不足就说明缺什么。',
         messages: finalMessages,
         maxTokens: ANSWER_MAX_TOKENS,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -1273,6 +1273,47 @@ async function handleAsk(ctx, req, res) {
               message: finish.failure?.message || '模型调用失败'
             })
             finished = true
+          }
+        }
+      }
+
+      // 有些模型在长工具链后仍只“想”不写；用最小提示再救一次，不带主对话全文。
+      if (!finished && !emittedText) {
+        const rescueFindings = toolFindings
+          .slice(-4)
+          .map((entry) => `【${entry.label}】\n${String(entry.output).slice(0, 2000)}`)
+          .join('\n\n')
+        const rescueText = [
+          `用户问题：\n${question}`,
+          rescueFindings ? `最近的工具查询结果：\n${rescueFindings}` : '',
+          '请直接给出最终回答。不要调用工具；如果信息不足，直接说明缺什么。'
+        ].filter(Boolean).join('\n\n')
+        for await (const chunk of llm.stream({
+          provider: route.provider,
+          model: route.model,
+          system: '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具。',
+          messages: [{ role: 'user', content: [{ type: 'text', text: rescueText }] }],
+          maxTokens: ANSWER_MAX_TOKENS,
+          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+          signal: controller.signal,
+          sessionId,
+          purpose: 'side-ask'
+        })) {
+          if (chunk.type === 'text-delta') {
+            emittedText = true
+            sseWrite(res, { type: 'delta', text: chunk.text })
+          } else if (chunk.type === 'usage') {
+            addUsage(usageTotals, chunk.usage)
+            usageSeen = true
+          } else if (chunk.type === 'finish') {
+            lastFinish = chunk.reason
+            if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
+              sseWrite(res, {
+                type: 'error',
+                message: chunk.reason.failure?.message || '模型调用失败'
+              })
+              finished = true
+            }
           }
         }
       }

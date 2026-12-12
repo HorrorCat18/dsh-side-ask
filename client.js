@@ -2206,7 +2206,7 @@ window.__ModuleLoader__.load({
         body,
         thread?.error
           ? h('div', { className: 'dsa-error', role: 'alert' }, `${t('error.label')}: ${thread.error}`)
-          : thread.truncated
+          : thread?.truncated
             ? h('div', { className: 'dsa-truncated' }, t('msg.truncated'))
             : null,
         h(Composer, {

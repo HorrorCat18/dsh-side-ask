@@ -1332,7 +1332,17 @@ async function handleAsk(ctx, req, res) {
       sseWrite(res, { type: 'done', truncated: true })
     } else if (!finished) {
       if (emittedText) sseWrite(res, { type: 'done' })
-      else {
+      else if (toolFindings.length > 0) {
+        // 模型始终不吐字时，至少把查到的内容作为文字返回，不让整轮变成纯报错。
+        const fallbackText = [
+          '模型这次没有给出文字回答。以下是本次查询到的工具结果，供你参考：',
+          ...toolFindings
+            .slice(-5)
+            .map((entry) => `\n【${entry.label}】\n${String(entry.output).slice(0, 2000)}`)
+        ].join('\n')
+        sseWrite(res, { type: 'delta', text: fallbackText })
+        sseWrite(res, { type: 'done' })
+      } else {
         const details = [
           `结束原因：${lastFinish?.kind ?? '未知'}`,
           toolCallCount > 0 ? `工具调用：${toolCallCount} 次` : '没有工具调用',

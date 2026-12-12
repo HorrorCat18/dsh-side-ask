@@ -63,7 +63,7 @@ const SYSTEM_PROMPT = [
   '下面按时间顺序给出主对话的消息作为上下文：user / assistant / tool 三种角色，较长的工具输出可能已被截断。',
   '要求：',
   '1. 直接回答用户这次的侧问，不要复述主对话；回答要具体，能引用上下文里的代码、路径、命令时就引用。',
-  '2. 你只有只读工具 read / grep / glob，可以查看当前工作区的文件；不能写文件、不能执行命令、不能修改任何东西。需要动手操作时，明确说明这部分应由主对话完成。',
+  '2. 你只有只读工具 list / read / grep / glob：list 列目录，read 读文件，grep 搜内容，glob 按名字找文件。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令、不能修改任何东西。要看目录就用 list，不要去试 bash。需要动手操作时，明确说明这部分应由主对话完成。',
   '3. 侧问不会写入主对话，所以不要尝试「确认」「继续执行」这类会改变状态的动作。',
   '4. 默认使用用户提问所用的语言作答。'
 ].join('\n')
@@ -330,12 +330,24 @@ const IGNORED_DIRS = new Set([
 /** 侧问可用的工具：只有读，没有写/执行。 */
 const READ_ONLY_TOOLS = [
   {
-    name: 'read',
-    description: 'Read a UTF-8 text file inside the current workspace. Returns numbered lines.',
+    name: 'list',
+    description: 'List a directory inside the current workspace (names only, dirs end with /). Use this instead of ls/bash.',
     parameters: {
       type: 'object',
       properties: {
-        path: { type: 'string', description: 'File path relative to the workspace root.' },
+        path: { type: 'string', description: 'Directory path relative to the workspace root or absolute inside it. Default ".".' }
+      },
+      required: [],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'read',
+    description: 'Read a UTF-8 text file inside the current workspace (returns numbered lines), or list a directory when path is a directory.',
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File or directory path relative to the workspace root. A directory returns its entries.' },
         offset: { type: 'number', description: '1-based first line to return. Default 1.' },
         limit: { type: 'number', description: 'Maximum lines to return. Default 200, max 400.' }
       },
@@ -444,6 +456,27 @@ async function walkFiles(fs, dirTarget, relPrefix, out, depth) {
   }
 }
 
+/** 读取目录：列出直接子项，供模型在只读模式下“看一眼目录里有什么”。 */
+async function listDirectory(fs, target, displayPath) {
+  let entries
+  try {
+    entries = await fs.listDir(target)
+  } catch (error) {
+    throw new Error(`无法读取目录：${displayPath}（${String(error?.message ?? error)}）`)
+  }
+  const byName = (a, b) => String(a.name).localeCompare(String(b.name))
+  const dirs = entries.filter((entry) => entry.type === 'directory').sort(byName)
+  const files = entries.filter((entry) => entry.type === 'file').sort(byName)
+  const lines = [`目录：${displayPath || '.'}（${entries.length} 项）`]
+  for (const entry of dirs) lines.push(`[dir]  ${entry.name}/`)
+  for (const entry of files) {
+    lines.push(`[file] ${entry.name}${entry.size !== undefined ? `  ${entry.size} B` : ''}`)
+  }
+  if (entries.length === 0) lines.push('（空目录）')
+  lines.push('用 read 读具体文件，或用 glob(pattern:"*", path:"…") 看更深一层。')
+  return clip(lines.join('\n'), TOOL_OUTPUT_LIMIT)
+}
+
 async function runReadTool(ctx, session, args) {
   const fs = ctx.get('fs')
   if (!fs) throw new Error('宿主缺少 fs 服务')
@@ -454,7 +487,8 @@ async function runReadTool(ctx, session, args) {
   const { target } = await resolveWorkspaceTarget(fs, cwd, path)
   const info = await fs.stat(target)
   if (!info) throw new Error(`文件不存在：${path}`)
-  if (info.type !== 'file') throw new Error(`不是普通文件：${path}`)
+  if (info.type === 'directory') return listDirectory(fs, target, path)
+  if (info.type !== 'file') throw new Error(`不是文件或目录：${path}`)
   if (info.size !== undefined && info.size > 2_000_000) throw new Error(`文件太大（${info.size} 字节），请用 offset/limit 或 grep 定位`)
   const text = await fs.readText(target)
   const lines = text.split('\n')
@@ -547,6 +581,20 @@ async function runGlobTool(ctx, session, args) {
   return out.length > 0 ? out.join('\n') : '（没有匹配）'
 }
 
+/** list 工具：列目录；传文件则退回按文本读取。 */
+async function runListTool(ctx, session, args) {
+  const fs = ctx.get('fs')
+  if (!fs) throw new Error('宿主缺少 fs 服务')
+  const cwd = sessionCwd(ctx, session)
+  if (!cwd) throw new Error('不知道当前工作区')
+  const path = String(args?.path ?? '').trim() || '.'
+  const { target } = await resolveWorkspaceTarget(fs, cwd, path)
+  const info = await fs.stat(target)
+  if (!info) throw new Error(`目录不存在：${path}`)
+  if (info.type !== 'directory') return runReadTool(ctx, session, { path, limit: 200 })
+  return listDirectory(fs, target, path)
+}
+
 /** 执行一次只读工具调用，返回文本结果。 */
 async function runReadOnlyTool(ctx, session, call) {
   let args
@@ -555,10 +603,11 @@ async function runReadOnlyTool(ctx, session, call) {
   } catch {
     throw new Error('工具参数不是合法 JSON')
   }
+  if (call.name === 'list') return runListTool(ctx, session, args)
   if (call.name === 'read') return runReadTool(ctx, session, args)
   if (call.name === 'grep') return runGrepTool(ctx, session, args)
   if (call.name === 'glob') return runGlobTool(ctx, session, args)
-  throw new Error(`未知工具：${call.name}`)
+  throw new Error(`未知工具：${call.name}。侧问没有 shell/bash，也没有 ls/cat/git；可用工具只有 list、read、grep、glob。看目录用 list(path=<目录>)，读文件用 read(path=<文件>)，找文件用 glob(pattern:"**/*.py", path=<目录>)。`)
 }
 
 function toolLabel(call) {
@@ -1236,6 +1285,8 @@ async function handleAsk(ctx, req, res) {
           }
           if (chunk.name) call.name = chunk.name
           call.arguments += chunk.argumentsDelta ?? ''
+        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
           usageSeen = true
@@ -1360,6 +1411,8 @@ async function handleAsk(ctx, req, res) {
           emittedText = true
           answerText += chunk.text
           sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
           usageSeen = true
@@ -1398,6 +1451,8 @@ async function handleAsk(ctx, req, res) {
         if (chunk.type === 'text-delta') {
           emittedText = true
           sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
           usageSeen = true
@@ -1439,7 +1494,9 @@ async function handleAsk(ctx, req, res) {
           if (chunk.type === 'text-delta') {
             emittedText = true
             sseWrite(res, { type: 'delta', text: chunk.text })
-          } else if (chunk.type === 'usage') {
+          } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          sseWrite(res, { type: 'reasoning', text: chunk.text })
+        } else if (chunk.type === 'usage') {
             addUsage(usageTotals, chunk.usage)
             usageSeen = true
           } else if (chunk.type === 'finish') {

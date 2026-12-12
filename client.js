@@ -178,6 +178,9 @@ window.__ModuleLoader__.load({
       'depth.normal.hint': '不额外注入提示',
       'depth.careful.hint': '多检查上下文与逻辑',
       'msg.truncated': '回答达到输出上限，以上是已生成的部分。',
+      'reasoning.title': '思考过程',
+      'reasoning.thinking': '思考中…',
+      'reasoning.count': '{count} 字',
       'msg.usage': '用量 {total}',
       'msg.usage.title': '输入 {input} · 输出 {output}',
       'select.quote': '引用文本',
@@ -298,6 +301,9 @@ window.__ModuleLoader__.load({
       'depth.normal.hint': 'No extra prompt',
       'depth.careful.hint': 'Re-check context and logic',
       'msg.truncated': 'The answer hit the output limit; this is the partial response.',
+      'reasoning.title': 'Thinking',
+      'reasoning.thinking': 'Thinking…',
+      'reasoning.count': '{count} chars',
       'msg.usage': 'Usage {total}',
       'msg.usage.title': 'Input {input} · output {output}',
       'select.quote': 'Quote',
@@ -367,6 +373,8 @@ window.__ModuleLoader__.load({
         routeLoading: false,
         openIntent: null,
         pendingQuote: null,
+        /** 从主对话点「侧边提问」带引用进来时置真：让侧问输入框聚焦一次。 */
+        focusQuote: false,
         prefs: { provider: null, model: null, reasoningEffort: null, depth: 'normal' },
         catalog: null,
         catalogLoading: false,
@@ -573,6 +581,7 @@ window.__ModuleLoader__.load({
       state.activeId = null
       state.view = 'thread'
       state.pendingQuote = clean
+      state.focusQuote = true
       notify(sessionId)
     }
 
@@ -776,7 +785,7 @@ window.__ModuleLoader__.load({
         }))
 
       const now = Date.now()
-      const answer = { role: 'assistant', text: '', pending: true, at: now }
+      const answer = { role: 'assistant', text: '', reasoning: '', pending: true, at: now }
       const display = userItem ?? { role: 'user', text: question }
       thread.items.push(
         {
@@ -870,6 +879,9 @@ window.__ModuleLoader__.load({
                 notify(sessionId)
               } else if (event.type === 'delta' && typeof event.text === 'string') {
                 answer.text += event.text
+                flush(false)
+              } else if (event.type === 'reasoning' && typeof event.text === 'string') {
+                answer.reasoning += event.text
                 flush(false)
               } else if (event.type === 'usage' && event.usage) {
                 answer.usage = sanitizeUsage(event.usage) ?? answer.usage
@@ -985,6 +997,32 @@ window.__ModuleLoader__.load({
       return nodes
     }
 
+    /** 拆一行 GFM 表格：去掉首尾竖线，按 | 切分。 */
+    function splitTableRow(line) {
+      return String(line ?? '')
+        .trim()
+        .replace(/^\|/, '')
+        .replace(/\|$/, '')
+        .split('|')
+        .map((cell) => cell.trim())
+    }
+
+    /** 是否是 GFM 表格的分隔行（|---|、|:--:|、|--:| 等）。 */
+    function isTableSeparator(line) {
+      const text = String(line ?? '').trim()
+      if (!text.includes('|')) return false
+      const cells = splitTableRow(text)
+      return cells.length > 0 && cells.every((cell) => /^:?-{1,}:?$/.test(cell))
+    }
+
+    /** 从 :--- / :---: / ---: 读出列对齐。 */
+    function tableAlign(cell) {
+      const text = String(cell ?? '')
+      if (/^:-+:$/.test(text)) return 'center'
+      if (/^-+:$/.test(text)) return 'right'
+      return 'left'
+    }
+
     function renderMarkdown(text) {
       const source = String(text ?? '')
       const nodes = []
@@ -1035,6 +1073,69 @@ window.__ModuleLoader__.load({
           if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
             flush()
             nodes.push(h('hr', { key: nextKey('hr'), className: 'dsa-md-hr' }))
+            continue
+          }
+
+          // GFM 表格：当前行含 | 且下一行是分隔行，才按表格解析。
+          if (line.includes('|') && isTableSeparator(lines[lineIndex + 1])) {
+            flush()
+            const header = splitTableRow(line)
+            const aligns = splitTableRow(lines[lineIndex + 1]).map(tableAlign)
+            const rows = []
+            let cursor = lineIndex + 2
+            while (cursor < lines.length && lines[cursor].trim() && lines[cursor].includes('|')) {
+              rows.push(splitTableRow(lines[cursor]))
+              cursor += 1
+            }
+            lineIndex = cursor - 1
+            nodes.push(
+              h(
+                'div',
+                { key: nextKey('tw'), className: 'dsa-md-table-wrap' },
+                h(
+                  'table',
+                  { className: 'dsa-md-table' },
+                  h(
+                    'thead',
+                    null,
+                    h(
+                      'tr',
+                      null,
+                      header.map((cell, index) =>
+                        h(
+                          'th',
+                          {
+                            key: nextKey('th'),
+                            style: { textAlign: aligns[index] ?? 'left' }
+                          },
+                          renderInline(cell, nextKey('thi'))
+                        )
+                      )
+                    )
+                  ),
+                  h(
+                    'tbody',
+                    null,
+                    rows.map((row, rowIndex) =>
+                      h(
+                        'tr',
+                        { key: nextKey('tr') },
+                        header.map((_, index) =>
+                          h(
+                            'td',
+                            {
+                              key: nextKey('td'),
+                              style: { textAlign: aligns[index] ?? 'left' }
+                            },
+                            renderInline(row[index] ?? '', nextKey('tdi'))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
             continue
           }
 
@@ -1271,6 +1372,11 @@ window.__ModuleLoader__.load({
       .dsa-md { min-width: 0; }
       .dsa-md p { margin: 0 0 8px; white-space: pre-wrap; }
       .dsa-md p:last-child { margin-bottom: 0; }
+      .dsa-md-table-wrap { margin: 6px 0; overflow-x: auto; }
+      .dsa-md-table { border-collapse: collapse; font-size: 12px; min-width: 100%; }
+      .dsa-md-table th, .dsa-md-table td { border: 1px solid var(--dsw-alias-border-l1); padding: 4px 8px; vertical-align: top; }
+      .dsa-md-table th { background: var(--dsw-alias-bg-layer-2); font-weight: 600; white-space: nowrap; }
+      .dsa-md-table tbody tr:nth-child(even) td { background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 45%, transparent); }
       .dsa-md h1, .dsa-md h2, .dsa-md h3, .dsa-md h4, .dsa-md h5, .dsa-md h6 { margin: 12px 0 6px; font-weight: 600; line-height: 1.4; }
       .dsa-md h1 { font-size: 18px; }
       .dsa-md h2 { font-size: 16px; }
@@ -1290,6 +1396,14 @@ window.__ModuleLoader__.load({
       .dsa-dots i:nth-child(2) { animation-delay: .15s; }
       .dsa-dots i:nth-child(3) { animation-delay: .3s; }
       @keyframes dsa-blink { 0%, 60%, 100% { opacity: .25; } 30% { opacity: 1; } }
+      .dsa-reasoning { margin: 0 0 8px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-1); overflow: hidden; }
+      .dsa-reasoning-head { display: flex; align-items: center; gap: 6px; width: 100%; border: none; background: transparent; color: var(--dsw-alias-label-secondary); padding: 6px 8px; font-size: 11px; cursor: pointer; text-align: left; }
+      .dsa-reasoning-head:hover { background: var(--dsw-alias-bg-layer-2); }
+      .dsa-reasoning-title { font-weight: 600; }
+      .dsa-reasoning-count { flex: 1; opacity: .7; }
+      .dsa-reasoning-caret { display: inline-flex; transition: transform .15s; }
+      .dsa-reasoning-caret.open { transform: rotate(180deg); }
+      .dsa-reasoning-body { border-top: 1px solid var(--dsw-alias-border-l1); padding: 8px; font-size: 11.5px; line-height: 1.6; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
       .dsa-truncated { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
       .dsa-error { flex: none; color: var(--dsw-alias-state-error-primary); font-size: 12px; padding: 0 14px 6px; }
 
@@ -1758,7 +1872,7 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, quote, onRemoveQuote, activity, visible }) {
+    function Composer({ t, state, sessionId, draft, setDraft, onSend, onStop, onNew, streaming, canSend, quote, onRemoveQuote, activity, visible, focusQuote, onFocusConsumed }) {
       const inputRef = React.useRef(null)
       const menuRef = React.useRef(null)
       const modelBtnRef = React.useRef(null)
@@ -1801,6 +1915,13 @@ window.__ModuleLoader__.load({
         if (editing) return
         node.focus()
       }, [streaming, visible])
+
+      // 用户从主对话点「侧边提问」带引用进来：只聚焦这一次，之后正常流程不再抢焦点。
+      React.useEffect(() => {
+        if (!focusQuote) return
+        inputRef.current?.focus()
+        onFocusConsumed?.()
+      }, [focusQuote])
 
       React.useEffect(() => {
         if (!menuOpen) return undefined
@@ -2058,6 +2179,36 @@ window.__ModuleLoader__.load({
 
     // ── 线程视图 ────────────────────────────────────────────────────────────
 
+    function ReasoningBlock({ t, text, pending }) {
+      const [open, setOpen] = React.useState(Boolean(pending))
+      const wasPending = React.useRef(Boolean(pending))
+      React.useEffect(() => {
+        if (wasPending.current && !pending) setOpen(false)
+        wasPending.current = Boolean(pending)
+      }, [pending])
+      if (!text) return null
+      return h(
+        'div',
+        { className: 'dsa-reasoning' },
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dsa-reasoning-head',
+            onClick: () => setOpen((value) => !value)
+          },
+          h('span', { className: 'dsa-reasoning-title' }, pending ? t('reasoning.thinking') : t('reasoning.title')),
+          h('span', { className: 'dsa-reasoning-count' }, t('reasoning.count', { count: text.length })),
+          h(
+            'span',
+            { className: open ? 'dsa-reasoning-caret open' : 'dsa-reasoning-caret' },
+            h(ChevronDownGlyph)
+          )
+        ),
+        open ? h('div', { className: 'dsa-reasoning-body' }, text) : null
+      )
+    }
+
     function ThreadView({ t, state, sessionId, thread, onBack, onDelete, onNew, visible }) {
       const [draft, setDraft] = React.useState('')
       const scrollRef = React.useRef(null)
@@ -2220,6 +2371,7 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { className: 'dsa-answer-body' },
+                      h(ReasoningBlock, { t, text: item.reasoning, pending: Boolean(item.pending) }),
                       item.text
                         ? h('div', { className: 'dsa-md' }, renderMarkdown(item.text))
                         : item.pending
@@ -2326,7 +2478,11 @@ window.__ModuleLoader__.load({
           quote: thread ? null : state.pendingQuote,
           onRemoveQuote: () => clearPendingQuote(sessionId),
           activity: thread?.activity,
-          visible
+          visible,
+          focusQuote: state.focusQuote,
+          onFocusConsumed: () => {
+            state.focusQuote = false
+          }
         })
       )
     }

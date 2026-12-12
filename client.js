@@ -2983,7 +2983,7 @@ window.__ModuleLoader__.load({
               job.progress || job.detail
                 ? h('div', { className: 'dsa-job-detail' }, job.progress ?? job.detail)
                 : null,
-              timer
+              timer && live
                 ? h(
                     'div',
                     { className: 'dsa-job-timer' },

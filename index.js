@@ -260,15 +260,43 @@ function buildContext(session, budget) {
     const row = normalizeMessage(message)
     if (row) rows.push(row)
   }
-  const picked = []
+  if (rows.length === 0) return []
+
+  // 只按“从尾部往前塞”会在主对话很长时把最后几条用户问题挤掉：
+  // 尾部往往是工具结果/当前轮上下文，单条就能吃掉大半预算。
+  // 所以先保底选最近几条用户消息和助手回答，再用尾部上下文补满。
+  const selected = new Set()
   let used = 0
-  for (let index = rows.length - 1; index >= 0; index -= 1) {
-    const row = rows[index]
-    const cost = roughCost(row)
-    if (picked.length > 0 && used + cost > budget) break
-    picked.unshift(row)
+  const take = (index) => {
+    if (index < 0 || index >= rows.length || selected.has(index)) return
+    const cost = roughCost(rows[index])
+    if (used + cost > budget) return
+    selected.add(index)
     used += cost
   }
+
+  const hasText = (row) => Array.isArray(row.content) && row.content.some((block) => block.type === 'text' && block.text)
+  const userIndexes = []
+  const assistantIndexes = []
+  rows.forEach((row, index) => {
+    if (!hasText(row)) return
+    if (row.role === 'user') userIndexes.push(index)
+    else if (row.role === 'assistant') assistantIndexes.push(index)
+  })
+
+  // 最新的优先，保证“打开侧边前最后问的那句”一定在；再往前补两条。
+  for (const index of userIndexes.slice(-3).reverse()) take(index)
+  for (const index of assistantIndexes.slice(-3).reverse()) take(index)
+
+  // 剩余预算按时间倒序补当前轮的工具结果/上下文。
+  for (let index = rows.length - 1; index >= 0; index -= 1) {
+    if (selected.has(index)) continue
+    take(index)
+  }
+
+  const picked = [...selected]
+    .sort((left, right) => left - right)
+    .map((index) => rows[index])
   return sanitizeToolPairs(picked)
 }
 

@@ -769,12 +769,16 @@ window.__ModuleLoader__.load({
       return entry?.name || route.model
     }
 
-    async function askThread(sessionId, threadId, rawQuestion, userItem) {
+    async function askThread(sessionId, threadId, rawQuestion, userItem, attempt = 0) {
       const state = sessionState(sessionId)
       const thread = state.threads.find((value) => value.id === threadId)
       if (!thread) return
       const question = String(rawQuestion ?? '').trim()
       if (!question || thread.streaming) return
+      if (thread.retryTimer) {
+        window.clearTimeout(thread.retryTimer)
+        thread.retryTimer = null
+      }
 
       // 本线程自己的历史（不含本轮问题），让追问能接上。
       const history = thread.items
@@ -799,6 +803,7 @@ window.__ModuleLoader__.load({
       thread.streaming = true
       thread.error = null
       thread.truncated = false
+      thread.notice = null
       thread.meta = null
       thread.updatedAt = Date.now()
       thread.activity = null
@@ -913,10 +918,33 @@ window.__ModuleLoader__.load({
         if (streamError) throw new Error(streamError)
         if (!answer.text.trim()) throw new Error('模型没有给出文字回答，请重试或换一个模型')
       } catch (error) {
+        const message = String(error?.message ?? error)
+        const noContent = /completed response with no content|no content/i.test(message)
+          && !/max-tokens|output limit/i.test(message)
+        if (!controller.signal.aborted && noContent && !answer.text.trim() && attempt < 5) {
+          // 删掉刚加的失败回答和用户消息，10 秒后原样重发，最多再试 5 次。
+          const answerIndex = thread.items.indexOf(answer)
+          if (answerIndex >= 0) thread.items.splice(answerIndex, 1)
+          const last = thread.items[thread.items.length - 1]
+          if (last && last.role === 'user') thread.items.pop()
+          thread.error = null
+          thread.notice = `模型返回空内容，10 秒后重试（${attempt + 1}/5）`
+          thread.streaming = false
+          thread.controller = null
+          thread.activity = null
+          thread.updatedAt = Date.now()
+          persist(sessionId)
+          notify(sessionId)
+          thread.retryTimer = window.setTimeout(() => {
+            thread.retryTimer = null
+            void askThread(sessionId, threadId, question, display, attempt + 1)
+          }, 10000)
+          return
+        }
         if (controller.signal.aborted) {
           answer.stopped = true
         } else {
-          thread.error = String(error?.message ?? error)
+          thread.error = message
         }
       } finally {
         answer.pending = false
@@ -1404,6 +1432,7 @@ window.__ModuleLoader__.load({
       .dsa-reasoning-caret { display: inline-flex; transition: transform .15s; }
       .dsa-reasoning-caret.open { transform: rotate(180deg); }
       .dsa-reasoning-body { border-top: 1px solid var(--dsw-alias-border-l1); padding: 8px; font-size: 11.5px; line-height: 1.6; color: var(--dsw-alias-label-secondary); white-space: pre-wrap; word-break: break-word; max-height: 260px; overflow: auto; }
+      .dsa-notice { margin-top: 6px; padding: 0 14px 6px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
       .dsa-truncated { margin-top: 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); }
       .dsa-error { flex: none; color: var(--dsw-alias-state-error-primary); font-size: 12px; padding: 0 14px 6px; }
 
@@ -2423,7 +2452,9 @@ window.__ModuleLoader__.load({
           ? h('div', { className: 'dsa-error', role: 'alert' }, `${t('error.label')}: ${thread.error}`)
           : thread?.truncated
             ? h('div', { className: 'dsa-truncated' }, t('msg.truncated'))
-            : null,
+            : thread?.notice
+              ? h('div', { className: 'dsa-notice' }, thread.notice)
+              : null,
         thread?.pendingLimit
           ? h(
               'div',

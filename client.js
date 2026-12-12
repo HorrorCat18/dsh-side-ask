@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
     const JOB_TITLES_KEY = 'dsh.side-ask.job-titles.v1'
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
     const ROUTE_JOB_CLEAR = '/dsh-side-ask/rpc/job-clear'
+    const ROUTE_TOKEN_DECISION = '/dsh-side-ask/rpc/token-decision'
     const LIMITS_KEY = 'dsh.side-ask.limits.v1'
     const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 6, titleMaxChars: 10, roundMaxTokens: 8192 }
 
@@ -127,7 +128,12 @@ window.__ModuleLoader__.load({
       'settings.titleMin': '名称长度下限',
       'settings.titleMax': '名称长度上限',
       'settings.default': '默认 {value}',
-      'settings.hint': '单位 tokens；保存后对之后的请求生效。',
+      'settings.hint': '单位 tokens；每一轮回答单独计算，不跨轮累计。',
+      'limit.title': '本轮输出额度已用完',
+      'limit.body': '这一轮已用 {used} / 上限 {limit} tokens。要追加吗？追加后这一轮不再受这个上限约束，只影响这一轮。',
+      'limit.partial': '已写出的部分会保留，追加后接着往下写。',
+      'limit.add': '追加 token',
+      'limit.decline': '放弃',
       'settings.reset': '恢复默认',
       'settings.cancel': '取消',
       'settings.save': '保存',
@@ -242,7 +248,12 @@ window.__ModuleLoader__.load({
       'settings.titleMin': 'Title length min',
       'settings.titleMax': 'Title length max',
       'settings.default': 'Default {value}',
-      'settings.hint': 'Tokens; applies to future requests.',
+      'settings.hint': 'Tokens; counted per answer round, never accumulated across rounds.',
+      'limit.title': 'This round hit its output limit',
+      'limit.body': 'This round used {used} of {limit} tokens. Add more? The rest of this round will ignore that limit; the next round starts fresh.',
+      'limit.partial': 'What is already written stays; the answer continues from there.',
+      'limit.add': 'Add tokens',
+      'limit.decline': 'Stop here',
       'settings.reset': 'Reset defaults',
       'settings.cancel': 'Cancel',
       'settings.save': 'Save',
@@ -850,7 +861,8 @@ window.__ModuleLoader__.load({
                 thread.meta = {
                   provider: event.provider,
                   model: event.model,
-                  inherited: event.inherited
+                  inherited: event.inherited,
+                  ...(event.answerId ? { answerId: String(event.answerId) } : {})
                 }
                 if (!state.prefs.provider && event.provider && event.model) {
                   state.route = { provider: String(event.provider), model: String(event.model) }
@@ -861,6 +873,15 @@ window.__ModuleLoader__.load({
                 flush(false)
               } else if (event.type === 'usage' && event.usage) {
                 answer.usage = sanitizeUsage(event.usage) ?? answer.usage
+                notify(sessionId)
+              } else if (event.type === 'limit') {
+                // 本轮输出额度用完：底部弹窗问用户要不要追加；允许后本轮不再受上限约束。
+                thread.pendingLimit = {
+                  answerId: String(event.answerId || ''),
+                  partial: Boolean(event.partial),
+                  limit: Number(event.limit) || 0,
+                  usedTokens: Number(event.usedTokens) || 0
+                }
                 notify(sessionId)
               } else if (event.type === 'tool') {
                 thread.activity = event.phase === 'start'
@@ -894,6 +915,7 @@ window.__ModuleLoader__.load({
         thread.streaming = false
         thread.controller = null
         thread.activity = null
+        thread.pendingLimit = null
         thread.updatedAt = Date.now()
         persist(sessionId)
         flush(true)
@@ -1305,6 +1327,15 @@ window.__ModuleLoader__.load({
       .dsa-menu-sep { height: 1px; margin: 6px 6px; background: var(--dsw-alias-border-l1); }
       .dsa-activity { display: flex; align-items: center; gap: 6px; padding: 0 16px 6px; font-size: 11px; color: var(--dsw-alias-label-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .dsa-activity-dot { width: 6px; height: 6px; border-radius: 999px; background: var(--dsw-alias-brand-primary); animation: dsa-blink 1s infinite; }
+      .dsa-limit-backdrop { position: absolute; inset: 0; z-index: 35; display: flex; align-items: flex-end; background: rgb(118 122 130 / 30%); }
+      .dsa-limit-sheet { width: 100%; padding: 14px 16px 16px; border-radius: 14px 14px 0 0; border-top: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-overlay); box-shadow: 0 -8px 28px rgb(0 0 0 / 26%); }
+      .dsa-limit-title { font-size: 13px; font-weight: 600; }
+      .dsa-limit-body { margin-top: 5px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-secondary); }
+      .dsa-limit-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 13px; }
+      .dsa-limit-btn { border: none; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+      .dsa-limit-btn:hover { background: var(--dsw-alias-interactive-bg-hover); }
+      .dsa-limit-btn-primary { background: var(--dsw-alias-brand-primary); color: #fff; }
+      .dsa-limit-btn-primary:hover { background: var(--dsw-alias-brand-primary); filter: brightness(1.08); }
     `
 
     // ── 时间 ────────────────────────────────────────────────────────────────
@@ -1750,8 +1781,25 @@ window.__ModuleLoader__.load({
         node.style.height = `${Math.min(node.scrollHeight, 160)}px`
       }, [draft])
 
+      // 侧问回答结束（streaming: true → false）时不抢焦点：用户可能正在主对话输入框里打字。
+      const prevStreaming = React.useRef(streaming)
       React.useEffect(() => {
-        if (!streaming && visible !== false) inputRef.current?.focus()
+        const wasStreaming = prevStreaming.current
+        prevStreaming.current = streaming
+        if (visible === false || streaming) return
+        // 刚结束的这一轮不碰焦点
+        if (wasStreaming) return
+        const node = inputRef.current
+        if (!node) return
+        // 焦点已在别的输入框/可编辑元素里（主对话输入框等）就不动它
+        const active = document.activeElement
+        const editing = Boolean(
+          active
+          && active !== node
+          && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)
+        )
+        if (editing) return
+        node.focus()
       }, [streaming, visible])
 
       React.useEffect(() => {
@@ -2056,6 +2104,21 @@ window.__ModuleLoader__.load({
         onNew()
       }
 
+      const decideTokenLimit = (allow) => {
+        const pending = thread?.pendingLimit
+        if (!pending || !pending.answerId) return
+        thread.pendingLimit = null
+        notify(sessionId)
+        void fetch(ROUTE_TOKEN_DECISION, {
+          method: 'POST',
+          cache: 'no-store',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ answerId: pending.answerId, allow })
+        }).catch(() => {
+          /* 询问已超时/连接已断：忽略即可 */
+        })
+      }
+
       const inherited = thread?.meta?.inherited
       const subtitle = inherited
         ? t('thread.inherited', { count: inherited })
@@ -2209,6 +2272,46 @@ window.__ModuleLoader__.load({
           : thread?.truncated
             ? h('div', { className: 'dsa-truncated' }, t('msg.truncated'))
             : null,
+        thread?.pendingLimit
+          ? h(
+              'div',
+              { className: 'dsa-limit-backdrop' },
+              h(
+                'div',
+                { className: 'dsa-limit-sheet', onClick: (event) => event.stopPropagation() },
+                h('div', { className: 'dsa-limit-title' }, t('limit.title')),
+                h(
+                  'div',
+                  { className: 'dsa-limit-body' },
+                  t('limit.body', {
+                    used: formatTokenCount(thread.pendingLimit.usedTokens),
+                    limit: formatTokenCount(thread.pendingLimit.limit)
+                  })
+                ),
+                thread.pendingLimit.partial
+                  ? h('div', { className: 'dsa-limit-body' }, t('limit.partial'))
+                  : null,
+                h(
+                  'div',
+                  { className: 'dsa-limit-actions' },
+                  h(
+                    'button',
+                    { type: 'button', className: 'dsa-limit-btn', onClick: () => decideTokenLimit(false) },
+                    t('limit.decline')
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dsa-limit-btn dsa-limit-btn-primary',
+                      onClick: () => decideTokenLimit(true)
+                    },
+                    t('limit.add')
+                  )
+                )
+              )
+            )
+          : null,
         h(Composer, {
           t,
           state,

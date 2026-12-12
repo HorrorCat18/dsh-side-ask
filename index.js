@@ -24,6 +24,9 @@ const ROUTE_PATH = '/dsh-side-ask/rpc/ask'
 const SESSION_PATH = '/dsh-side-ask/rpc/session'
 const MODELS_PATH = '/dsh-side-ask/rpc/models'
 const MODEL_INFO_PATH = '/dsh-side-ask/rpc/model'
+
+/** 本轮 token 用完时，前端用它回话「追加 / 放弃」。 */
+const TOKEN_DECISION_PATH = '/dsh-side-ask/rpc/token-decision'
 const JOBS_PATH = '/dsh-side-ask/rpc/jobs'
 const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
 const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
@@ -42,8 +45,14 @@ const NAMING_CONTEXT_CHARS = 12_000
 const TOOL_TEXT_LIMIT = 2_500
 const MESSAGE_TEXT_LIMIT = 8_000
 
-/** 侧问回答的 token 上限。 */
+/** 侧问回答的 token 上限（每一轮单独计算，不跨轮累计）。 */
 const ANSWER_MAX_TOKENS = 8_192
+
+/** 等用户决定「是否追加 token」的最长时间；超时按放弃处理。 */
+const TOKEN_DECISION_TIMEOUT_MS = 300_000
+
+/** 一轮回答最多追加几次 token，防止无限续写。 */
+const MAX_EXTEND_ROUNDS = 3
 
 /** 单次侧问的兜底时限。 */
 const REQUEST_TIMEOUT_MS = 300_000
@@ -1009,6 +1018,53 @@ function handleSessionInfo(ctx, req, res) {
   sendJson(res, 200, { ok: true, provider: route?.provider ?? null, model: route?.model ?? null })
 }
 
+/** 等待用户决定「是否追加 token」的请求：answerId → 结算函数。 */
+const tokenWaits = new Map()
+
+/**
+ * 本轮输出额度用完时，向前端要一个决定：追加（本轮不再设上限）或放弃。
+ * 超时未决定按放弃处理，避免 SSE 连接永久挂着。
+ */
+function askTokenExtension(res, answerId, info) {
+  sseWrite(res, { type: 'limit', answerId, ...info })
+  return new Promise((resolve) => {
+    const settle = (allow) => {
+      clearTimeout(timer)
+      tokenWaits.delete(answerId)
+      resolve(allow === true)
+    }
+    const timer = setTimeout(() => settle(false), TOKEN_DECISION_TIMEOUT_MS)
+    tokenWaits.set(answerId, settle)
+  })
+}
+
+async function handleTokenDecision(ctx, req, res) {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, { allow: 'POST,OPTIONS' })
+    res.end()
+    return
+  }
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, { ok: false, error: String(error?.message ?? error) })
+    return
+  }
+  const answerId = String(body?.answerId ?? '')
+  const settle = tokenWaits.get(answerId)
+  if (!settle) {
+    sendJson(res, 404, { ok: false, error: '这次询问已结束或已过期' })
+    return
+  }
+  settle(body?.allow === true)
+  sendJson(res, 200, { ok: true })
+}
+
 function addUsage(total, usage) {
   if (!usage || typeof usage !== 'object') return
   for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens']) {
@@ -1109,8 +1165,10 @@ async function handleAsk(ctx, req, res) {
   // 客户端中途断开时 write 会触发 EPIPE；不让它变成未处理的 'error' 事件。
   res.on('error', () => {})
 
+  const answerId = randomUUID()
   sseWrite(res, {
     type: 'meta',
+    answerId,
     provider: route.provider,
     model: route.model,
     reasoningEffort: reasoningEffort ?? null,
@@ -1120,10 +1178,16 @@ async function handleAsk(ctx, req, res) {
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-  req.on('close', () => controller.abort())
+  req.on('close', () => {
+    controller.abort()
+    // 用户在等待弹窗时关掉了面板：把挂起的询问按“放弃”结算，别留死等待。
+    tokenWaits.get(answerId)?.(false)
+  })
 
   let finished = false
   let emittedText = false
+  let answerText = ''
+  let finalTruncated = false
   let usageSeen = false
   let lastFinish = null
   let toolCallCount = 0
@@ -1152,7 +1216,7 @@ async function handleAsk(ctx, req, res) {
         system: systemPrompt,
         messages,
         ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
-        maxTokens: allowTools ? roundMaxTokens : ANSWER_MAX_TOKENS,
+        maxTokens: roundMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,
@@ -1161,6 +1225,7 @@ async function handleAsk(ctx, req, res) {
         if (chunk.type === 'text-delta') {
           emittedText = true
           textParts.push(chunk.text)
+          if (!allowTools) answerText += chunk.text
           sseWrite(res, { type: 'delta', text: chunk.text })
         } else if (chunk.type === 'tool-call-delta' && allowTools) {
           const key = chunk.id || `call-${round}-${calls.size}`
@@ -1184,13 +1249,12 @@ async function handleAsk(ctx, req, res) {
             })
             finished = true
           } else if (finish?.kind === 'max-tokens') {
-            if (!allowTools && emittedText) {
-              // 最终回答已经吐了一部分：保留它，别用错误把已有内容盖掉。
-              truncated = true
-              finished = true
-            } else {
-              // 工具轮/没文字：停止工具循环，交给下面的“纯回答 + 最小兜底”。
+            if (allowTools) {
+              // 工具轮命中上限：停止工具循环，交给下面的“纯回答”兜底。
               tokenHit = true
+            } else {
+              // 最终回答命中本轮上限：先别结束，问用户要不要追加（见下方 while）。
+              finalTruncated = true
             }
           }
         }
@@ -1245,6 +1309,72 @@ async function handleAsk(ctx, req, res) {
       }
     }
 
+    // 最终回答命中“每轮输出上限”：先问一句要不要追加，而不是直接截断或报错。
+    // 追加后这一轮不再传 maxTokens，等于不受插件设置的上限约束；只影响本轮，
+    // 下一轮重新按设置计算（限制是每轮，不是整个侧问对话的累计）。
+    let extendRounds = 0
+    while (!finished && finalTruncated) {
+      finalTruncated = false
+      if (extendRounds >= MAX_EXTEND_ROUNDS) {
+        truncated = emittedText
+        break
+      }
+      const allow = await askTokenExtension(res, answerId, {
+        partial: emittedText,
+        limit: roundMaxTokens,
+        usedTokens: usageTotals.outputTokens,
+        reasoningTokens: usageTotals.reasoningTokens
+      })
+      if (!allow) {
+        if (emittedText) {
+          truncated = true
+        } else {
+          sseWrite(res, { type: 'error', message: '本轮输出额度已用完，未追加 token，没有拿到文字。' })
+          finished = true
+        }
+        break
+      }
+      extendRounds += 1
+      const continuation = emittedText
+        ? [
+            ...messages,
+            {
+              role: 'assistant',
+              id: randomUUID(),
+              content: [{ type: 'text', text: answerText }],
+              source: { kind: 'model', provider: route.provider, model: route.model }
+            }
+          ]
+        : messages
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system: systemPrompt,
+        messages: continuation,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        signal: controller.signal,
+        sessionId,
+        purpose: 'side-ask'
+      })) {
+        if (chunk.type === 'text-delta') {
+          emittedText = true
+          answerText += chunk.text
+          sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'usage') {
+          addUsage(usageTotals, chunk.usage)
+          usageSeen = true
+        } else if (chunk.type === 'finish') {
+          lastFinish = chunk.reason
+          if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
+            sseWrite(res, { type: 'error', message: chunk.reason.failure?.message || '模型调用失败' })
+            finished = true
+          } else if (chunk.reason?.kind === 'max-tokens') {
+            finalTruncated = true
+          }
+        }
+      }
+    }
+
     // 工具轮次用完了（或模型一直只调工具）却还没文字：用一份“纯消息”再要一次回答。
     if (!finished && !emittedText) {
       const findings = toolFindings
@@ -1259,7 +1389,7 @@ async function handleAsk(ctx, req, res) {
         model: route.model,
         system: '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具；信息不足就说明缺什么。',
         messages: finalMessages,
-        maxTokens: ANSWER_MAX_TOKENS,
+        maxTokens: roundMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,
@@ -1300,7 +1430,7 @@ async function handleAsk(ctx, req, res) {
           model: route.model,
           system: '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具。',
           messages: [{ role: 'user', content: [{ type: 'text', text: rescueText }] }],
-          maxTokens: ANSWER_MAX_TOKENS,
+          maxTokens: roundMaxTokens,
           ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
           signal: controller.signal,
           sessionId,
@@ -1423,6 +1553,11 @@ export function apply(ctx) {
           path: JOB_CLEAR_PATH,
           handler: (req, res) => handleJobClear(scoped, req, res)
         })
+        const disposeTokenDecision = scoped.webServer.register({
+          kind: 'exact',
+          path: TOKEN_DECISION_PATH,
+          handler: (req, res) => handleTokenDecision(scoped, req, res)
+        })
         return () => {
           disposeInfo()
           disposeAsk()
@@ -1433,6 +1568,7 @@ export function apply(ctx) {
           disposeJobStop()
           disposeJobTitle()
           disposeJobClear()
+          disposeTokenDecision()
         }
       },
       'dsh-side-ask: 侧问接口'

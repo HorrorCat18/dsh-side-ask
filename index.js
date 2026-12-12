@@ -1124,6 +1124,8 @@ async function handleAsk(ctx, req, res) {
   let finished = false
   let emittedText = false
   let usageSeen = false
+  let lastFinish = null
+  let toolCallCount = 0
   const usageTotals = {
     inputTokens: 0,
     outputTokens: 0,
@@ -1171,6 +1173,7 @@ async function handleAsk(ctx, req, res) {
           usageSeen = true
         } else if (chunk.type === 'finish') {
           finish = chunk.reason
+          lastFinish = chunk.reason
           if (finish?.kind === 'error' || finish?.kind === 'aborted') {
             sseWrite(res, {
               type: 'error',
@@ -1180,7 +1183,7 @@ async function handleAsk(ctx, req, res) {
           } else if (finish?.kind === 'max-tokens') {
             sseWrite(res, {
               type: 'error',
-              message: '模型在思考时用完输出上限，没有给出完整回答。可以换一个模型，或把问题拆小。'
+              message: '模型在思考时用完输出上限（max-tokens），没有给出完整回答。可以换一个模型，或调高设置里的输出上限。'
             })
             finished = true
           }
@@ -1191,6 +1194,7 @@ async function handleAsk(ctx, req, res) {
       if (!allowTools) break
       const usableCalls = [...calls.values()].filter((call) => call.name)
       if (usableCalls.length === 0) break
+      toolCallCount += usableCalls.length
 
       const text = textParts.join('')
       const assistantContent = []
@@ -1262,6 +1266,7 @@ async function handleAsk(ctx, req, res) {
           usageSeen = true
         } else if (chunk.type === 'finish') {
           finish = chunk.reason
+          lastFinish = chunk.reason
           if (finish?.kind === 'error' || finish?.kind === 'aborted') {
             sseWrite(res, {
               type: 'error',
@@ -1278,9 +1283,16 @@ async function handleAsk(ctx, req, res) {
     if (!finished) {
       if (emittedText) sseWrite(res, { type: 'done' })
       else {
+        const details = [
+          `结束原因：${lastFinish?.kind ?? '未知'}`,
+          toolCallCount > 0 ? `工具调用：${toolCallCount} 次` : '没有工具调用',
+          usageSeen
+            ? `tokens：输入 ${usageTotals.inputTokens} / 输出 ${usageTotals.outputTokens} / 推理 ${usageTotals.reasoningTokens}`
+            : '没有 token 统计'
+        ].join('；')
         sseWrite(res, {
           type: 'error',
-          message: '模型没有给出文字回答，请重试或换一个模型。'
+          message: `模型没有给出文字回答（${details}）。这不一定是 token 上限；如果输出/推理 tokens 接近上限，可换一个模型或调高设置里的上限。`
         })
       }
     }

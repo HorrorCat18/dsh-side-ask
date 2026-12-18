@@ -42,7 +42,7 @@ Side Ask opens a side conversation in the right sidebar. Every question reads th
 dsh plugin --profile web add dsh-side-ask
 
 # 本地开发
-dsh plugin --profile web add /home/hithcat/下载/dsh-side-ask
+dsh plugin --profile web add /home/hithcat/XX/plugins/dsh/dsh-side-ask
 ```
 
 要求 DSH `>= 0.2.2-alpha.2`，web profile。

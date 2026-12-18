@@ -41,7 +41,6 @@ window.__ModuleLoader__.load({
     const ROUTE_JOB_TITLE = '/dsh-side-ask/rpc/job-title'
     const ROUTE_JOB_CLEAR = '/dsh-side-ask/rpc/job-clear'
     const ROUTE_TOKEN_DECISION = '/dsh-side-ask/rpc/token-decision'
-    const ROUTE_SEND_MAIN = '/dsh-side-ask/rpc/send-main'
     const LIMITS_KEY = 'dsh.side-ask.limits.v1'
     const DEFAULT_LIMITS = { titleMaxTokens: 150, titleMinChars: 6, titleMaxChars: 10, roundMaxTokens: 8192 }
 
@@ -179,11 +178,6 @@ window.__ModuleLoader__.load({
       'depth.normal.hint': '不额外注入提示',
       'depth.careful.hint': '多检查上下文与逻辑',
       'msg.truncated': '回答达到输出上限，以上是已生成的部分。',
-      'msg.sendMain': '发到主对话',
-      'msg.sendMain.title': '把这条指令发给主 Agent（会打断当前思考）',
-      'msg.sendingMain': '发送中…',
-      'msg.sentMain': '已发送',
-      'msg.sendMain.failed': '发送失败',
       'reasoning.title': '思考过程',
       'reasoning.thinking': '思考中…',
       'reasoning.count': '{count} 字',
@@ -307,11 +301,6 @@ window.__ModuleLoader__.load({
       'depth.normal.hint': 'No extra prompt',
       'depth.careful.hint': 'Re-check context and logic',
       'msg.truncated': 'The answer hit the output limit; this is the partial response.',
-      'msg.sendMain': 'Send to main',
-      'msg.sendMain.title': 'Send this instruction to the main agent (cancels its current turn)',
-      'msg.sendingMain': 'Sending…',
-      'msg.sentMain': 'Sent',
-      'msg.sendMain.failed': 'Send failed',
       'reasoning.title': 'Thinking',
       'reasoning.thinking': 'Thinking…',
       'reasoning.count': '{count} chars',
@@ -1393,9 +1382,6 @@ window.__ModuleLoader__.load({
       .dsa-time { padding: 0 3px; opacity: .8; }
       .dsa-copy { display: grid; place-items: center; width: 20px; height: 20px; border: none; border-radius: 5px; background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0; opacity: .75; transition: opacity .12s ease, background-color .12s ease; }
 
-      .dsa-send-main { border: none; background: transparent; color: var(--dsw-alias-label-secondary); font-size: 11px; line-height: 16px; padding: 2px 6px; border-radius: 6px; cursor: pointer; }
-      .dsa-send-main:hover:not(:disabled) { background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary); }
-      .dsa-send-main:disabled { opacity: .75; cursor: default; }
       .dsa-msg:hover .dsa-copy, .dsa-copy:focus-visible { opacity: 1; }
       .dsa-copy:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
       .dsa-usage { display: inline-flex; align-items: center; gap: 3px; padding: 0 6px; border-radius: 999px; background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 10px; line-height: 16px; white-space: nowrap; }
@@ -1621,51 +1607,6 @@ window.__ModuleLoader__.load({
           onClick
         },
         copied ? h(CheckGlyph) : h(CopyGlyph)
-      )
-    }
-
-    function SendMainButton({ t, sessionId, text }) {
-      const [state, setState] = React.useState('idle')
-      const timer = React.useRef(null)
-      React.useEffect(() => () => {
-        if (timer.current) clearTimeout(timer.current)
-      }, [])
-      const onClick = async () => {
-        if (state !== 'idle' || !text.trim()) return
-        setState('sending')
-        try {
-          const response = await fetch(ROUTE_SEND_MAIN, {
-            method: 'POST',
-            keepalive: true,
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sessionId, text, mode: 'followup' })
-          })
-          const data = await response.json().catch(() => null)
-          if (!response.ok || !data?.ok) throw new Error(data?.error || 'send failed')
-          setState('sent')
-          timer.current = setTimeout(() => setState('idle'), 1500)
-        } catch (error) {
-          setState('failed')
-          timer.current = setTimeout(() => setState('idle'), 2500)
-        }
-      }
-      const idle = state === 'idle'
-      return h(
-        'button',
-        {
-          type: 'button',
-          className: 'dsa-send-main',
-          title: idle ? t('msg.sendMain.title') : t('msg.sendMain.failed'),
-          disabled: !idle,
-          onClick
-        },
-        state === 'sending'
-          ? t('msg.sendingMain')
-          : state === 'sent'
-            ? t('msg.sentMain')
-            : state === 'failed'
-              ? t('msg.sendMain.failed')
-              : t('msg.sendMain')
       )
     }
 
@@ -2441,7 +2382,6 @@ window.__ModuleLoader__.load({
                     h(
                       'div',
                       { className: 'dsa-msg-meta' },
-                      h(SendMainButton, { t, sessionId, text: fullUserText(item) }),
                       h(CopyButton, { t, text: fullUserText(item) }),
                       h('span', { className: 'dsa-time' }, formatStamp(item.at))
                     )

@@ -32,7 +32,6 @@ const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
 const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
 const JOB_TITLE_PATH = '/dsh-side-ask/rpc/job-title'
 const JOB_CLEAR_PATH = '/dsh-side-ask/rpc/job-clear'
-const SEND_MAIN_PATH = '/dsh-side-ask/rpc/send-main'
 
 /** 请求体上限。 */
 const MAX_BODY_BYTES = 256 * 1024
@@ -64,9 +63,10 @@ const SYSTEM_PROMPT = [
   '下面按时间顺序给出主对话的消息作为上下文：user / assistant / tool 三种角色，较长的工具输出可能已被截断。',
   '要求：',
   '1. 直接回答用户这次的侧问，不要复述主对话；回答要具体，能引用上下文里的代码、路径、命令时就引用。',
-  '2. 你只有只读工具 list / read / grep / glob，以及联网工具 web_search（搜网页）和 web_fetch（抓网页正文）。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令、不能修改任何东西。要看目录就用 list，不要去试 bash。需要动手操作时，明确说明这部分应由主对话完成。回答中用 markdown 链接引用搜索来源的 URL。',
-  '3. 侧问不会写入主对话，所以不要尝试「确认」「继续执行」这类会改变状态的动作。',
-  '4. 默认使用用户提问所用的语言作答。'
+  '2. 你的工具：只读的 list / read / grep / glob；联网的 web_search / web_fetch；查后台任务的 job_list；停后台任务的 job_stop；给主对话发消息的 send_to_main。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令。要看目录就用 list，不要去试 bash。回答中用 markdown 链接引用搜索来源的 URL。',
+  '3. job_stop 和 send_to_main 会改变主对话/后台任务的状态：只有用户在本轮侧问里明确要求停止某个任务、或明确要求把内容告诉主对话时才调用；调用 job_stop 时必须带用户给出的停止原因，不要把侧问自己的猜测当成原因。其它时候只回答问题，不要擅自停任务或给主对话发指令。',
+  '4. 侧问的回答不会自动写入主对话；需要主对话知道时，按上一条用 send_to_main。',
+  '5. 默认使用用户提问所用的语言作答。'
 ].join('\n')
 
 /** 侧边提问的“思考程度”：只改系统提示，不动模型的 reasoningEffort。 */
@@ -447,6 +447,42 @@ const READ_ONLY_TOOLS = [
       required: ['url'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'job_list',
+    description: 'List background jobs of the current main conversation session: id, status, title, command and start time.',
+    parameters: {
+      type: 'object',
+      properties: {},
+      required: [],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'job_stop',
+    description: 'Stop one background job of the current session and notify the main conversation with the user-supplied reason. Only call when the user explicitly asks to stop that job.',
+    parameters: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: 'Job id from job_list.' },
+        reason: { type: 'string', description: 'Why the user wants to stop it; copied to the main conversation.' }
+      },
+      required: ['jobId', 'reason'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'send_to_main',
+    description: 'Send a message, plan or instruction from the user to the main conversation agent. Only call when the user explicitly asks you to tell the main conversation something.',
+    parameters: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'The message to deliver to the main agent.' },
+        wake: { type: 'boolean', description: 'Whether the main agent should act on it now. Default true. Use false to only add it to context.' }
+      },
+      required: ['message'],
+      additionalProperties: false
+    }
   }
 ]
 
@@ -690,6 +726,103 @@ async function runWebTool(ctx, name, args, route) {
   return clip(`${head}\n\n${body}${result?.truncated ? '\n\n（内容已截断）' : ''}`, TOOL_OUTPUT_LIMIT)
 }
 
+/** 把一条消息从侧问投递给主对话。running 时用 steer 在下一步接入，不打断当前轮；idle 时 followup 开新一轮。 */
+function deliverToMain(ctx, sessionId, text, wake) {
+  const agent = ctx.get('agents')?.get(sessionId)
+  if (!agent) throw new Error('主对话不在主机上（可能已关闭或尚未启动）')
+  const message = {
+    role: 'user',
+    id: randomUUID(),
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' }
+  }
+  if (!wake) {
+    agent.inject(message)
+    return '已加入主对话上下文（不会主动唤醒它）。'
+  }
+  if (agent.status === 'running') {
+    agent.steer(message)
+    return '已发送给主对话，它会在下一步看到。'
+  }
+  agent.followup(message)
+  return '已发送给主对话，它会开始新一轮处理。'
+}
+
+/** 侧问里会改变主对话/任务状态的三个工具：job_list / job_stop / send_to_main。 */
+async function runActionTool(ctx, session, name, args) {
+  const sessionId = session.id
+  if (name === 'job_list') {
+    const jobs = ctx.get('jobs')
+    if (!jobs) throw new Error('宿主缺少 jobs 服务')
+    const list = jobs.list(sessionId)
+    if (list.length === 0) return '（当前没有后台任务）'
+    return clip(
+      list.slice(0, 40).map((job) => {
+        const label = String(job.label ?? '').split('\n')[0].slice(0, 120)
+        const started = Number(job.startedAt) ? new Date(Number(job.startedAt)).toLocaleString() : '未知'
+        return [
+          `- id=${job.id}`,
+          `status=${job.status}`,
+          `started=${started}`,
+          `label=${label}`
+        ].join(' | ')
+      }).join('\n') + '\n\n要停止某个任务用 job_stop(jobId, reason)；reason 必须写用户给出的原因。',
+      TOOL_OUTPUT_LIMIT
+    )
+  }
+
+  if (name === 'job_stop') {
+    const jobs = ctx.get('jobs')
+    if (!jobs) throw new Error('宿主缺少 jobs 服务')
+    const jobId = String(args?.jobId ?? '').trim()
+    const reason = String(args?.reason ?? '').trim()
+    if (!jobId) throw new Error('job_stop 需要 jobId（先用 job_list 查）')
+    if (!reason) throw new Error('job_stop 需要 reason（用户要求停止的原因）')
+    let job
+    try {
+      job = jobs.get(jobId, sessionId)
+    } catch (error) {
+      throw new Error(`找不到该任务：${String(error?.message ?? error)}`)
+    }
+    const label = String(job.label ?? '').split('\n')[0].slice(0, 160)
+    try {
+      jobs.kill(jobId, sessionId, reason)
+    } catch (error) {
+      throw new Error(`停止失败：${String(error?.message ?? error)}`)
+    }
+    let notified = false
+    let delivery = '主对话不在主机上，未通知。'
+    try {
+      delivery = deliverToMain(
+        ctx,
+        sessionId,
+        [
+          '（来自侧边提问）用户在侧边栏主动停止了后台任务，并说明了原因：',
+          `任务：${label}`,
+          `任务 ID：${jobId}`,
+          `停止原因：${reason}`,
+          '请根据这个原因调整后续计划；不要重新启动这个任务，除非用户明确要求。'
+        ].join('\n'),
+        true
+      )
+      notified = true
+    } catch {
+      notified = false
+    }
+    return `已停止任务「${label}」（${jobId}）。已通知主对话：${notified ? '是' : '否'}。${delivery}`
+  }
+
+  if (name === 'send_to_main') {
+    const text = String(args?.message ?? '').trim()
+    if (!text) throw new Error('send_to_main 需要 message')
+    const wake = args?.wake !== false
+    const delivery = deliverToMain(ctx, sessionId, `（来自侧边提问）\n${text}`, wake)
+    return delivery
+  }
+
+  throw new Error(`未知工具：${name}`)
+}
+
 /** 执行一次只读/联网工具调用，返回文本结果。 */
 async function runReadOnlyTool(ctx, session, call, route) {
   let args
@@ -703,7 +836,10 @@ async function runReadOnlyTool(ctx, session, call, route) {
   if (call.name === 'grep') return runGrepTool(ctx, session, args)
   if (call.name === 'glob') return runGlobTool(ctx, session, args)
   if (call.name === 'web_search' || call.name === 'web_fetch') return runWebTool(ctx, call.name, args, route)
-  throw new Error(`未知工具：${call.name}。侧问没有 shell/bash，也没有 ls/cat/git；可用工具是 list、read、grep、glob、web_search、web_fetch。`)
+  if (call.name === 'job_list' || call.name === 'job_stop' || call.name === 'send_to_main') {
+    return runActionTool(ctx, session, call.name, args)
+  }
+  throw new Error(`未知工具：${call.name}。可用工具是 list、read、grep、glob、web_search、web_fetch、job_list、job_stop、send_to_main。`)
 }
 
 function toolLabel(call) {
@@ -718,6 +854,9 @@ function toolLabel(call) {
   if (call.name === 'glob') return `匹配 ${args.pattern ?? ''}`
   if (call.name === 'web_search') return `搜索 ${args.query ?? ''}`
   if (call.name === 'web_fetch') return `抓取 ${args.url ?? ''}`
+  if (call.name === 'job_list') return '查看后台任务'
+  if (call.name === 'job_stop') return `停止任务 ${args.jobId ?? ''}`
+  if (call.name === 'send_to_main') return '发送给主对话'
   return call.name
 }
 
@@ -1133,59 +1272,6 @@ async function handleJobClear(ctx, req, res) {
     return
   }
   sendJson(res, 200, { ok: true, removed })
-}
-
-/** 把侧边写下的一条指令发给主对话：默认先打断当前思考，再作为用户消息发给主 Agent。 */
-async function handleSendMain(ctx, req, res) {
-  if (req.method !== 'POST') {
-    sendJson(res, 405, { ok: false, error: '只接受 POST' })
-    return
-  }
-  let body
-  try {
-    body = await readJsonBody(req)
-  } catch (error) {
-    sendJson(res, Number(error?.statusCode) || 400, {
-      ok: false,
-      error: String(error?.message ?? error)
-    })
-    return
-  }
-  const sessionId = String(body?.sessionId ?? '')
-  const text = String(body?.text ?? '').trim()
-  const mode = body?.mode === 'inject' ? 'inject' : 'followup'
-  if (!sessionId || !text) {
-    sendJson(res, 400, { ok: false, error: '缺少 sessionId / text' })
-    return
-  }
-  const agent = ctx.get('agents')?.get(sessionId)
-  if (!agent) {
-    sendJson(res, 404, { ok: false, error: '主对话不在主机上（可能已关闭或尚未启动）' })
-    return
-  }
-  const message = {
-    role: 'user',
-    id: randomUUID(),
-    content: [{ type: 'text', text }],
-    source: { kind: 'user' }
-  }
-  try {
-    if (mode === 'inject') {
-      agent.inject(message)
-    } else {
-      // 与停止任务的“发消息”一致：先停掉当前思考，再排入这条用户消息。
-      try {
-        agent.cancel({ kind: 'user' })
-      } catch {
-        /* 已经空闲时 cancel 可能无操作 */
-      }
-      agent.followup(message)
-    }
-  } catch (error) {
-    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
-    return
-  }
-  sendJson(res, 200, { ok: true, mode })
 }
 
 // ── 请求处理 ──────────────────────────────────────────────────────────────
@@ -1766,11 +1852,6 @@ export function apply(ctx) {
           path: TOKEN_DECISION_PATH,
           handler: (req, res) => handleTokenDecision(scoped, req, res)
         })
-        const disposeSendMain = scoped.webServer.register({
-          kind: 'exact',
-          path: SEND_MAIN_PATH,
-          handler: (req, res) => handleSendMain(scoped, req, res)
-        })
         return () => {
           disposeInfo()
           disposeAsk()
@@ -1782,7 +1863,6 @@ export function apply(ctx) {
           disposeJobTitle()
           disposeJobClear()
           disposeTokenDecision()
-          disposeSendMain()
         }
       },
       'dsh-side-ask: 侧问接口'

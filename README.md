@@ -85,9 +85,15 @@ dsh plugin --profile web add /home/hithcat/下载/dsh-side-ask
 
 文件工具由宿主 `index.js` 直接实现（`runReadTool` / `runGrepTool` / `runGlobTool`），只读 `ctx.fs`，并用 `fs.contains()` 把路径限制在当前 Session 的工作区内；网页工具走 `ctx.web`，需要 DSH 配置了可用的搜索/抓取提供方。没有写文件、删除、执行命令的能力。工具调用进度会以「读取 xxx / 搜索 xxx」的形式显示在输入卡片上方。
 
-## 发到主对话
+## 侧问能执行的动作（工具）
 
-每条侧问的用户消息旁有「发到主对话」按钮：点击后把这条指令作为用户消息发给主 Agent（`agent.cancel` 后 `agent.followup`，会打断主对话当前思考）。接口是 `POST /dsh-side-ask/rpc/send-main`，参数 `{ sessionId, text, mode }`，`mode=inject` 时只注入上下文、不唤醒主 Agent。
+在侧边对话里明确要求时，模型会调用这些会改状态的工具（不需要手动点按钮）：
+
+- `job_list`：列出当前主对话 Session 的后台任务（id、状态、开始时间、命令）；
+- `job_stop(jobId, reason)`：停止该 Session 下的一个后台任务，并把「用户从侧边停止了任务 + 原因」发给主对话；主对话运行中时用 `agent.steer()` 在下一步接入，空闲时 `agent.inject()`，**不会 cancel 主对话当前轮**；
+- `send_to_main(message, wake)`：把用户在侧问里定的方案/指令发给主对话。`wake=true`（默认）时，主对话运行中用 `agent.steer()` 下一步看到，空闲时用 `agent.followup()` 开新一轮；`wake=false` 只 `agent.inject()` 进上下文不唤醒。
+
+模型只在用户明确要求停止某个任务或明确要求转告主对话时才调用；`job_stop` 必须带用户给出的原因。侧问自己不能擅自停任务或给主对话发指令。
 
 ## 上下文从哪来
 

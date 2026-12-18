@@ -397,7 +397,7 @@ window.__ModuleLoader__.load({
         .slice(-MAX_ITEMS)
         .map((item) => ({
           role: item.role,
-          text: typeof item.text === 'string' ? item.text : '',
+          text: typeof item.text === 'string' ? stripToolMarkup(item.text) : '',
           ...(typeof item.quote === 'string' && item.quote.trim() ? { quote: item.quote } : {}),
           ...(sanitizeUsage(item.usage) ? { usage: sanitizeUsage(item.usage) } : {}),
           at: Number(item.at) || fallback
@@ -948,6 +948,7 @@ window.__ModuleLoader__.load({
         }
       } finally {
         answer.pending = false
+        if (answer.text) answer.text = stripToolMarkup(answer.text)
         if (!answer.text.trim() && thread.error) {
           const index = thread.items.indexOf(answer)
           if (index >= 0) thread.items.splice(index, 1)
@@ -977,6 +978,14 @@ window.__ModuleLoader__.load({
     }
 
     // ── Markdown 渲染（标题 / 列表 / 引用 / 粗斜体 / 行内代码 / 链接 / 代码块）──
+
+    /** 去掉模型误吐到正文里的 DSML 工具调用标记，避免显示原始标记。 */
+    function stripToolMarkup(text) {
+      let out = String(text ?? '')
+      out = out.replace(/<[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[\s\S]*?<\/[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*calls\s*>/g, '')
+      out = out.replace(/<\/?[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[^>]*>/g, '')
+      return out.trim()
+    }
 
     function safeHref(url) {
       const value = String(url ?? '').trim()
@@ -2403,7 +2412,7 @@ window.__ModuleLoader__.load({
                       { className: 'dsa-answer-body' },
                       h(ReasoningBlock, { t, text: item.reasoning, pending: Boolean(item.pending) }),
                       item.text
-                        ? h('div', { className: 'dsa-md' }, renderMarkdown(item.text))
+                        ? h('div', { className: 'dsa-md' }, renderMarkdown(stripToolMarkup(item.text)))
                         : item.pending
                           ? h('span', { className: 'dsa-dots' }, h('i'), h('i'), h('i'))
                           : item.stopped
@@ -2417,7 +2426,7 @@ window.__ModuleLoader__.load({
                   h(
                     'div',
                     { className: 'dsa-msg-meta dsa-msg-meta-assistant' },
-                    item.text ? h(CopyButton, { t, text: item.text }) : null,
+                    item.text ? h(CopyButton, { t, text: stripToolMarkup(item.text) }) : null,
                     item.usage
                       ? h(
                           'span',

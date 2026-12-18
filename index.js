@@ -76,6 +76,28 @@ const DEPTH_PROMPTS = {
   careful: '【思考程度：谨慎】回答前请在内部多次检查：1) 主对话上下文里的关键事实是否引用正确；2) 你的推理链是否有跳步或矛盾；3) 结论是否直接回答了用户的问题。检查过程不要输出，只给最终答案。'
 }
 
+/** 判断流式文本开头是不是 DSML 工具调用标记：wait 继续等，leak 确认是，pass 正常文本。 */
+function classifyDsmlShield(text) {
+  const value = String(text ?? '').replace(/^\s+/, '')
+  if (!value) return 'wait'
+  const markers = ['<｜｜DSML｜｜', '<｜｜DSML|', '<|DSML|', '<|DSML｜']
+  if (markers.some((marker) => marker.startsWith(value) || value.startsWith(marker))) {
+    if (markers.some((marker) => marker.startsWith(value))) return 'wait'
+    return 'leak'
+  }
+  return 'pass'
+}
+
+/** 某些模型在没有 tools 的轮次仍会把原生工具调用标记（DSML）当正文吐出来；去掉它。 */
+function stripLeakedToolMarkup(text) {
+  let out = String(text ?? '')
+  // 完整 <｜｜DSML｜｜ calls> … </｜｜DSML｜｜ calls> 块
+  out = out.replace(/<[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[\s\S]*?<\/[|｜]{1,2}\s*DSML\s*[|｜]{1,2}\s*calls\s*>/g, '')
+  // 残留的开/闭标签
+  out = out.replace(/<\/?[|｜]{1,2}\s*DSML\s*[|｜]{1,2}[^>]*>/g, '')
+  return out.trim()
+}
+
 // ── HTTP 小工具 ────────────────────────────────────────────────────────────
 
 function sendJson(res, status, value) {
@@ -1516,11 +1538,16 @@ async function handleAsk(ctx, req, res) {
       const textParts = []
       const calls = new Map()
       let finish = null
+      let shield = ''
+      let shieldState = allowTools ? 'open' : 'buffer'
+      const roundSystem = allowTools
+        ? systemPrompt
+        : `${systemPrompt}\n\n【本轮不提供任何工具】不要再尝试调用工具，也不要输出任何工具调用标记（例如 DSML 的 calls / invoke 块）；只根据已有上下文和已经拿到的工具结果，直接用文字回答；信息不足就说明缺什么。`
 
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: systemPrompt,
+        system: roundSystem,
         messages,
         ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
         maxTokens: roundMaxTokens,
@@ -1530,10 +1557,24 @@ async function handleAsk(ctx, req, res) {
         purpose: 'side-ask'
       })) {
         if (chunk.type === 'text-delta') {
-          emittedText = true
           textParts.push(chunk.text)
-          if (!allowTools) answerText += chunk.text
-          sseWrite(res, { type: 'delta', text: chunk.text })
+          if (shieldState === 'pass') {
+            emittedText = true
+            sseWrite(res, { type: 'delta', text: chunk.text })
+          } else if (shieldState === 'buffer') {
+            // 最后一轮不提供工具，先攒着，结束前再过滤并一次性显示。
+          } else if (shieldState === 'open') {
+            shield += chunk.text
+            const verdict = classifyDsmlShield(shield)
+            if (verdict === 'pass') {
+              shieldState = 'pass'
+              emittedText = true
+              sseWrite(res, { type: 'delta', text: shield })
+              shield = ''
+            } else if (verdict === 'leak') {
+              shieldState = 'leak'
+            }
+          }
         } else if (chunk.type === 'tool-call-delta' && allowTools) {
           const key = chunk.id || `call-${round}-${calls.size}`
           let call = calls.get(key)
@@ -1569,8 +1610,27 @@ async function handleAsk(ctx, req, res) {
         }
       }
 
+      if (shieldState === 'open' && shield) {
+        // 文本太短还不足以判断；不是 DSML 就正常发出去。
+        if (classifyDsmlShield(shield) !== 'leak') {
+          emittedText = true
+          sseWrite(res, { type: 'delta', text: shield })
+        }
+        shieldState = 'pass'
+      }
       if (finished || tokenHit) break
-      if (!allowTools) break
+      if (!allowTools) {
+        const clean = stripLeakedToolMarkup(textParts.join(''))
+        if (clean) {
+          emittedText = true
+          answerText += clean
+          sseWrite(res, { type: 'delta', text: clean })
+        } else if (textParts.join('').trim()) {
+          // 整轮只有泄露的工具调用标记：不显示它，交给后面的兜底请求重新要文字。
+          lastFinish = { kind: 'empty-answer' }
+        }
+        break
+      }
       const usableCalls = [...calls.values()].filter((call) => call.name)
       if (usableCalls.length === 0) break
       toolCallCount += usableCalls.length
@@ -1698,7 +1758,7 @@ async function handleAsk(ctx, req, res) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具；信息不足就说明缺什么。',
+        system: '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具，也不要输出任何工具调用标记（如 DSML）；信息不足就说明缺什么。',
         messages: finalMessages,
         maxTokens: roundMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -1736,12 +1796,12 @@ async function handleAsk(ctx, req, res) {
         const rescueText = [
           `用户问题：\n${question}`,
           rescueFindings ? `最近的工具查询结果：\n${rescueFindings}` : '',
-          '请直接给出最终回答。不要调用工具；如果信息不足，直接说明缺什么。'
+          '请直接给出最终回答。不要调用工具，也不要输出工具调用标记（如 DSML）；如果信息不足，直接说明缺什么。'
         ].filter(Boolean).join('\n\n')
         for await (const chunk of llm.stream({
           provider: route.provider,
           model: route.model,
-          system: '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具。',
+          system: '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具，也不要输出工具调用标记（如 DSML）。',
           messages: [{ role: 'user', content: [{ type: 'text', text: rescueText }] }],
           maxTokens: roundMaxTokens,
           ...(reasoningEffort === undefined ? {} : { reasoningEffort }),

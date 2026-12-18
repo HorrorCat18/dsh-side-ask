@@ -54,6 +54,9 @@ const TOKEN_DECISION_TIMEOUT_MS = 300_000
 /** 一轮回答最多追加几次 token，防止无限续写。 */
 const MAX_EXTEND_ROUNDS = 3
 
+/** 在模型没有 tools 可用的轮次附加：明确禁止再用工具格式，避免它把 DSML 标记当正文吐出来。 */
+const NO_TOOLS_NOTE = '\n\n【本轮不提供任何工具】不要再尝试调用工具，也不要输出任何工具调用标记（例如 DSML 的 calls / invoke 块）；只根据已有上下文和已经拿到的工具结果，直接用文字回答；信息不足就说明缺什么。'
+
 /** 单次侧问的兜底时限。 */
 const REQUEST_TIMEOUT_MS = 300_000
 
@@ -1532,6 +1535,80 @@ async function handleAsk(ctx, req, res) {
   }
   const baseMessages = messages.slice()
   const toolFindings = []
+  /** 无工具的文字回答：每轮受 roundMaxTokens 限制；达到上限先问用户是否追加，允许后这一轮继续时不再带 maxTokens。 */
+  const streamTextWithAsk = async (system, base) => {
+    let text = ''
+    let limited = true
+    let extendRounds = 0
+    for (;;) {
+      let finish = null
+      const streamMessages = text
+        ? [
+            ...base,
+            {
+              role: 'assistant',
+              id: randomUUID(),
+              content: [{ type: 'text', text }],
+              source: { kind: 'model', provider: route.provider, model: route.model }
+            }
+          ]
+        : base
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system,
+        messages: streamMessages,
+        ...(limited ? { maxTokens: roundMaxTokens } : {}),
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+        signal: controller.signal,
+        sessionId,
+        purpose: 'side-ask'
+      })) {
+        if (chunk.type === 'text-delta') {
+          emittedText = true
+          text += chunk.text
+          sseWrite(res, { type: 'delta', text: chunk.text })
+        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          sseWrite(res, { type: 'reasoning', text: chunk.text })
+        } else if (chunk.type === 'usage') {
+          addUsage(usageTotals, chunk.usage)
+          usageSeen = true
+        } else if (chunk.type === 'finish') {
+          lastFinish = chunk.reason
+          if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
+            sseWrite(res, { type: 'error', message: chunk.reason.failure?.message || '模型调用失败' })
+            finished = true
+            return text
+          }
+          finish = chunk.reason
+        }
+      }
+      if (finished) return text
+      if (finish?.kind !== 'max-tokens') return text
+      if (extendRounds >= MAX_EXTEND_ROUNDS) {
+        if (text) truncated = true
+        return text
+      }
+      const allow = await askTokenExtension(res, answerId, {
+        partial: Boolean(text),
+        limit: roundMaxTokens,
+        usedTokens: usageTotals.outputTokens,
+        reasoningTokens: usageTotals.reasoningTokens
+      })
+      if (!allow) {
+        if (text) {
+          truncated = true
+        } else {
+          sseWrite(res, { type: 'error', message: '本轮输出额度已用完，未追加 token，没有拿到文字。' })
+          finished = true
+        }
+        return text
+      }
+      extendRounds += 1
+      limited = false
+    }
+  }
+
   try {
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       const allowTools = round < MAX_TOOL_ROUNDS - 1
@@ -1540,9 +1617,7 @@ async function handleAsk(ctx, req, res) {
       let finish = null
       let shield = ''
       let shieldState = allowTools ? 'open' : 'buffer'
-      const roundSystem = allowTools
-        ? systemPrompt
-        : `${systemPrompt}\n\n【本轮不提供任何工具】不要再尝试调用工具，也不要输出任何工具调用标记（例如 DSML 的 calls / invoke 块）；只根据已有上下文和已经拿到的工具结果，直接用文字回答；信息不足就说明缺什么。`
+      const roundSystem = allowTools ? systemPrompt : `${systemPrompt}${NO_TOOLS_NOTE}`
 
       for await (const chunk of llm.stream({
         provider: route.provider,
@@ -1600,8 +1675,14 @@ async function handleAsk(ctx, req, res) {
             finished = true
           } else if (finish?.kind === 'max-tokens') {
             if (allowTools) {
-              // 工具轮命中上限：停止工具循环，交给下面的“纯回答”兜底。
-              tokenHit = true
+              if (calls.size === 0 && textParts.join('').trim()) {
+                // 这一轮没调工具、只在写文字：它就是最终回答被截断，问用户要不要追加。
+                answerText = textParts.join('')
+                finalTruncated = true
+              } else {
+                // 工具调用或空输出命中上限：停止工具循环，交给下面的“纯回答”兜底（兜底自带追加询问）。
+                tokenHit = true
+              }
             } else {
               // 最终回答命中本轮上限：先别结束，问用户要不要追加（见下方 while）。
               finalTruncated = true
@@ -1718,7 +1799,7 @@ async function handleAsk(ctx, req, res) {
       for await (const chunk of llm.stream({
         provider: route.provider,
         model: route.model,
-        system: systemPrompt,
+        system: `${systemPrompt}${NO_TOOLS_NOTE}`,
         messages: continuation,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
@@ -1754,38 +1835,10 @@ async function handleAsk(ctx, req, res) {
       const finalMessages = findings
         ? [...baseMessages, { role: 'user', content: [{ type: 'text', text: `工具查询结果：\n${findings}` }] }]
         : baseMessages
-      let finish = null
-      for await (const chunk of llm.stream({
-        provider: route.provider,
-        model: route.model,
-        system: '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具，也不要输出任何工具调用标记（如 DSML）；信息不足就说明缺什么。',
-        messages: finalMessages,
-        maxTokens: roundMaxTokens,
-        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-        signal: controller.signal,
-        sessionId,
-        purpose: 'side-ask'
-      })) {
-        if (chunk.type === 'text-delta') {
-          emittedText = true
-          sseWrite(res, { type: 'delta', text: chunk.text })
-        } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
-          sseWrite(res, { type: 'reasoning', text: chunk.text })
-        } else if (chunk.type === 'usage') {
-          addUsage(usageTotals, chunk.usage)
-          usageSeen = true
-        } else if (chunk.type === 'finish') {
-          finish = chunk.reason
-          lastFinish = chunk.reason
-          if (finish?.kind === 'error' || finish?.kind === 'aborted') {
-            sseWrite(res, {
-              type: 'error',
-              message: finish.failure?.message || '模型调用失败'
-            })
-            finished = true
-          }
-        }
-      }
+      await streamTextWithAsk(
+        '你是旁注助手。根据主对话上下文和工具查询结果直接回答用户；不要调用任何工具，也不要输出任何工具调用标记（如 DSML）；信息不足就说明缺什么。',
+        finalMessages
+      )
 
       // 有些模型在长工具链后仍只“想”不写；用最小提示再救一次，不带主对话全文。
       if (!finished && !emittedText) {
@@ -1798,36 +1851,10 @@ async function handleAsk(ctx, req, res) {
           rescueFindings ? `最近的工具查询结果：\n${rescueFindings}` : '',
           '请直接给出最终回答。不要调用工具，也不要输出工具调用标记（如 DSML）；如果信息不足，直接说明缺什么。'
         ].filter(Boolean).join('\n\n')
-        for await (const chunk of llm.stream({
-          provider: route.provider,
-          model: route.model,
-          system: '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具，也不要输出工具调用标记（如 DSML）。',
-          messages: [{ role: 'user', content: [{ type: 'text', text: rescueText }] }],
-          maxTokens: roundMaxTokens,
-          ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
-          signal: controller.signal,
-          sessionId,
-          purpose: 'side-ask'
-        })) {
-          if (chunk.type === 'text-delta') {
-            emittedText = true
-            sseWrite(res, { type: 'delta', text: chunk.text })
-          } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
-          sseWrite(res, { type: 'reasoning', text: chunk.text })
-        } else if (chunk.type === 'usage') {
-            addUsage(usageTotals, chunk.usage)
-            usageSeen = true
-          } else if (chunk.type === 'finish') {
-            lastFinish = chunk.reason
-            if (chunk.reason?.kind === 'error' || chunk.reason?.kind === 'aborted') {
-              sseWrite(res, {
-                type: 'error',
-                message: chunk.reason.failure?.message || '模型调用失败'
-              })
-              finished = true
-            }
-          }
-        }
+        await streamTextWithAsk(
+          '你是旁注助手。只根据下面给出的信息直接回答；不要调用任何工具，也不要输出任何工具调用标记（如 DSML）。',
+          [{ role: 'user', content: [{ type: 'text', text: rescueText }] }]
+        )
       }
     }
 

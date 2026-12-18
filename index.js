@@ -32,6 +32,7 @@ const JOB_OUTPUT_PATH = '/dsh-side-ask/rpc/job-output'
 const JOB_STOP_PATH = '/dsh-side-ask/rpc/job-stop'
 const JOB_TITLE_PATH = '/dsh-side-ask/rpc/job-title'
 const JOB_CLEAR_PATH = '/dsh-side-ask/rpc/job-clear'
+const SEND_MAIN_PATH = '/dsh-side-ask/rpc/send-main'
 
 /** 请求体上限。 */
 const MAX_BODY_BYTES = 256 * 1024
@@ -63,7 +64,7 @@ const SYSTEM_PROMPT = [
   '下面按时间顺序给出主对话的消息作为上下文：user / assistant / tool 三种角色，较长的工具输出可能已被截断。',
   '要求：',
   '1. 直接回答用户这次的侧问，不要复述主对话；回答要具体，能引用上下文里的代码、路径、命令时就引用。',
-  '2. 你只有只读工具 list / read / grep / glob：list 列目录，read 读文件，grep 搜内容，glob 按名字找文件。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令、不能修改任何东西。要看目录就用 list，不要去试 bash。需要动手操作时，明确说明这部分应由主对话完成。',
+  '2. 你只有只读工具 list / read / grep / glob，以及联网工具 web_search（搜网页）和 web_fetch（抓网页正文）。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令、不能修改任何东西。要看目录就用 list，不要去试 bash。需要动手操作时，明确说明这部分应由主对话完成。回答中用 markdown 链接引用搜索来源的 URL。',
   '3. 侧问不会写入主对话，所以不要尝试「确认」「继续执行」这类会改变状态的动作。',
   '4. 默认使用用户提问所用的语言作答。'
 ].join('\n')
@@ -421,6 +422,31 @@ const READ_ONLY_TOOLS = [
       required: ['pattern'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'web_search',
+    description: 'Search the web for current information. Returns a summary and source URLs; cite the URLs in your answer.',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Search query.' },
+        max_results: { type: 'number', description: 'Maximum number of sources. Default 5, max 10.' }
+      },
+      required: ['query'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'web_fetch',
+    description: 'Fetch one HTTP(S) URL and return its decoded text content.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'The URL to fetch.' }
+      },
+      required: ['url'],
+      additionalProperties: false
+    }
   }
 ]
 
@@ -633,8 +659,39 @@ async function runListTool(ctx, session, args) {
   return listDirectory(fs, target, path)
 }
 
-/** 执行一次只读工具调用，返回文本结果。 */
-async function runReadOnlyTool(ctx, session, call) {
+/** web_search / web_fetch：走宿主的 ctx.web，模型只拿到整理后的文本。 */
+async function runWebTool(ctx, name, args, route) {
+  const web = ctx.get('web')
+  if (!web) throw new Error('宿主没有启用网页服务（ctx.web）')
+  if (name === 'web_search') {
+    const query = String(args?.query ?? '').trim()
+    if (!query) throw new Error('web_search 需要 query')
+    const result = await web.search({
+      query,
+      maxResults: clampInt(args?.max_results, 1, 10, 5),
+      ...(route?.provider ? { llmProvider: route.provider } : {})
+    })
+    const parts = []
+    if (result?.content) parts.push(String(result.content))
+    for (const source of result?.sources ?? []) {
+      const excerpt = source.summary || source.snippet || ''
+      parts.push(`- [${source.title || source.url}](${source.url})${excerpt ? ` — ${excerpt}` : ''}`)
+    }
+    if (parts.length === 0) parts.push('没有搜索结果。')
+    if (result?.truncated) parts.push('（结果已截断，可缩小查询范围。）')
+    parts.push('请在回答中用 markdown 链接引用来源 URL。')
+    return clip(parts.join('\n\n'), TOOL_OUTPUT_LIMIT)
+  }
+  const url = String(args?.url ?? '').trim()
+  if (!url) throw new Error('web_fetch 需要 url')
+  const result = await web.fetch({ url })
+  const body = String(result?.body?.content ?? '')
+  const head = `URL：${result?.url ?? url}\n状态码：${result?.statusCode ?? '未知'}`
+  return clip(`${head}\n\n${body}${result?.truncated ? '\n\n（内容已截断）' : ''}`, TOOL_OUTPUT_LIMIT)
+}
+
+/** 执行一次只读/联网工具调用，返回文本结果。 */
+async function runReadOnlyTool(ctx, session, call, route) {
   let args
   try {
     args = call.arguments ? JSON.parse(call.arguments) : {}
@@ -645,7 +702,8 @@ async function runReadOnlyTool(ctx, session, call) {
   if (call.name === 'read') return runReadTool(ctx, session, args)
   if (call.name === 'grep') return runGrepTool(ctx, session, args)
   if (call.name === 'glob') return runGlobTool(ctx, session, args)
-  throw new Error(`未知工具：${call.name}。侧问没有 shell/bash，也没有 ls/cat/git；可用工具只有 list、read、grep、glob。看目录用 list(path=<目录>)，读文件用 read(path=<文件>)，找文件用 glob(pattern:"**/*.py", path=<目录>)。`)
+  if (call.name === 'web_search' || call.name === 'web_fetch') return runWebTool(ctx, call.name, args, route)
+  throw new Error(`未知工具：${call.name}。侧问没有 shell/bash，也没有 ls/cat/git；可用工具是 list、read、grep、glob、web_search、web_fetch。`)
 }
 
 function toolLabel(call) {
@@ -658,6 +716,8 @@ function toolLabel(call) {
   if (call.name === 'read') return `读取 ${args.path ?? ''}`
   if (call.name === 'grep') return `搜索 ${args.pattern ?? ''}`
   if (call.name === 'glob') return `匹配 ${args.pattern ?? ''}`
+  if (call.name === 'web_search') return `搜索 ${args.query ?? ''}`
+  if (call.name === 'web_fetch') return `抓取 ${args.url ?? ''}`
   return call.name
 }
 
@@ -1075,6 +1135,59 @@ async function handleJobClear(ctx, req, res) {
   sendJson(res, 200, { ok: true, removed })
 }
 
+/** 把侧边写下的一条指令发给主对话：默认先打断当前思考，再作为用户消息发给主 Agent。 */
+async function handleSendMain(ctx, req, res) {
+  if (req.method !== 'POST') {
+    sendJson(res, 405, { ok: false, error: '只接受 POST' })
+    return
+  }
+  let body
+  try {
+    body = await readJsonBody(req)
+  } catch (error) {
+    sendJson(res, Number(error?.statusCode) || 400, {
+      ok: false,
+      error: String(error?.message ?? error)
+    })
+    return
+  }
+  const sessionId = String(body?.sessionId ?? '')
+  const text = String(body?.text ?? '').trim()
+  const mode = body?.mode === 'inject' ? 'inject' : 'followup'
+  if (!sessionId || !text) {
+    sendJson(res, 400, { ok: false, error: '缺少 sessionId / text' })
+    return
+  }
+  const agent = ctx.get('agents')?.get(sessionId)
+  if (!agent) {
+    sendJson(res, 404, { ok: false, error: '主对话不在主机上（可能已关闭或尚未启动）' })
+    return
+  }
+  const message = {
+    role: 'user',
+    id: randomUUID(),
+    content: [{ type: 'text', text }],
+    source: { kind: 'user' }
+  }
+  try {
+    if (mode === 'inject') {
+      agent.inject(message)
+    } else {
+      // 与停止任务的“发消息”一致：先停掉当前思考，再排入这条用户消息。
+      try {
+        agent.cancel({ kind: 'user' })
+      } catch {
+        /* 已经空闲时 cancel 可能无操作 */
+      }
+      agent.followup(message)
+    }
+  } catch (error) {
+    sendJson(res, 500, { ok: false, error: String(error?.message ?? error) })
+    return
+  }
+  sendJson(res, 200, { ok: true, mode })
+}
+
 // ── 请求处理 ──────────────────────────────────────────────────────────────
 
 /**
@@ -1380,7 +1493,7 @@ async function handleAsk(ctx, req, res) {
         let output
         let isError = false
         try {
-          output = await runReadOnlyTool(ctx, session, call)
+          output = await runReadOnlyTool(ctx, session, call, route)
         } catch (error) {
           output = `工具执行失败：${String(error?.message ?? error)}`
           isError = true
@@ -1653,6 +1766,11 @@ export function apply(ctx) {
           path: TOKEN_DECISION_PATH,
           handler: (req, res) => handleTokenDecision(scoped, req, res)
         })
+        const disposeSendMain = scoped.webServer.register({
+          kind: 'exact',
+          path: SEND_MAIN_PATH,
+          handler: (req, res) => handleSendMain(scoped, req, res)
+        })
         return () => {
           disposeInfo()
           disposeAsk()
@@ -1664,6 +1782,7 @@ export function apply(ctx) {
           disposeJobTitle()
           disposeJobClear()
           disposeTokenDecision()
+          disposeSendMain()
         }
       },
       'dsh-side-ask: 侧问接口'

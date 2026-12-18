@@ -72,22 +72,29 @@ dsh plugin --profile web add /home/hithcat/下载/dsh-side-ask
 
 只有这两个按钮同时存在时才覆盖；如果本插件被禁用，原「引用文本」自动恢复。
 
-## 只读工具
+## 只读与联网工具
 
-侧边提问可以调用三个只读工具：
+侧边提问可以调用这些工具：
 
+- `list`：列出工作区内的目录；
 - `read`：读工作区内的 UTF-8 文本文件，返回带行号的片段；
 - `grep`：在工作区内按正则搜索，返回 `路径:行号: 内容`；
-- `glob`：按 glob 列出工作区文件。
+- `glob`：按 glob 列出工作区文件；
+- `web_search`：通过宿主 `ctx.web.search()` 搜索网页，返回摘要和来源链接；
+- `web_fetch`：通过宿主 `ctx.web.fetch()` 抓取一个 URL 的正文。
 
-工具由宿主 `index.js` 直接实现（`runReadTool` / `runGrepTool` / `runGlobTool`），只读 `ctx.fs`，并用 `fs.contains()` 把路径限制在当前 Session 的工作区内；没有写文件、删除、执行命令的能力。工具调用进度会以「读取 xxx / 搜索 xxx」的形式显示在输入卡片上方。
+文件工具由宿主 `index.js` 直接实现（`runReadTool` / `runGrepTool` / `runGlobTool`），只读 `ctx.fs`，并用 `fs.contains()` 把路径限制在当前 Session 的工作区内；网页工具走 `ctx.web`，需要 DSH 配置了可用的搜索/抓取提供方。没有写文件、删除、执行命令的能力。工具调用进度会以「读取 xxx / 搜索 xxx」的形式显示在输入卡片上方。
+
+## 发到主对话
+
+每条侧问的用户消息旁有「发到主对话」按钮：点击后把这条指令作为用户消息发给主 Agent（`agent.cancel` 后 `agent.followup`，会打断主对话当前思考）。接口是 `POST /dsh-side-ask/rpc/send-main`，参数 `{ sessionId, text, mode }`，`mode=inject` 时只注入上下文、不唤醒主 Agent。
 
 ## 上下文从哪来
 
 宿主半边在每次提问时调用 `session.deriveMessages()`，取主对话的 user / assistant / tool 消息：
 
 - 丢掉 system / developer 消息与推理块，避免把主 Agent 的工具权限带进侧边提问；
-- 工具结果截断到 2500 字符、普通文本 8000 字符，整体控制在 12 万字符内（超出留最近消息）；
+- 历史消息完整继承，不再按字符预算截断（只对图片占位、丢弃推理块）；
 - 自动修剪工具调用配对（开头孤立结果、结尾未完成的 tool-call、无主的结果）；
 - 侧边提问使用独立的系统提示：明确没有工具权限、不接管主对话；
 - 模型沿用主对话最近一次请求的 `provider/model`，读不到时退回默认模型。

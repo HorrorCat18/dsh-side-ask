@@ -64,7 +64,7 @@ const SYSTEM_PROMPT = [
   '要求：',
   '1. 直接回答用户这次的侧问，不要复述主对话；回答要具体，能引用上下文里的代码、路径、命令时就引用。',
   '2. 你的工具：只读的 list / read / grep / glob；联网的 web_search / web_fetch；查后台任务的 job_list；停后台任务的 job_stop；给主对话发消息的 send_to_main。没有 bash/shell，也没有 ls、cat、git 等命令，不能写文件、不能执行命令。要看目录就用 list，不要去试 bash。回答中用 markdown 链接引用搜索来源的 URL。',
-  '3. job_stop 和 send_to_main 会改变主对话/后台任务的状态：只有用户在本轮侧问里明确要求停止某个任务、或明确要求把内容告诉主对话时才调用；调用 job_stop 时必须带用户给出的停止原因，不要把侧问自己的猜测当成原因。其它时候只回答问题，不要擅自停任务或给主对话发指令。',
+  '3. job_stop 和 send_to_main 会改变主对话/后台任务的状态：只有用户在本轮侧问里明确要求停止某个任务、或明确要求把内容告诉主对话时才调用；调用 job_stop 时必须带用户给出的停止原因，不要把侧问自己的猜测当成原因。job_stop 会立即停止任务并打断主对话当前轮以送达原因；send_to_main 默认不打断主对话，运行中在下一步看到，空闲时开新一轮。其它时候只回答问题，不要擅自停任务或给主对话发指令。',
   '4. 侧问的回答不会自动写入主对话；需要主对话知道时，按上一条用 send_to_main。',
   '5. 默认使用用户提问所用的语言作答。'
 ].join('\n')
@@ -460,7 +460,7 @@ const READ_ONLY_TOOLS = [
   },
   {
     name: 'job_stop',
-    description: 'Stop one background job of the current session and notify the main conversation with the user-supplied reason. Only call when the user explicitly asks to stop that job.',
+    description: 'Stop one background job of the current session immediately and notify the main conversation with the user-supplied reason. The notification interrupts the main conversation current turn so it is seen right away. Only call when the user explicitly asks to stop that job.',
     parameters: {
       type: 'object',
       properties: {
@@ -726,8 +726,14 @@ async function runWebTool(ctx, name, args, route) {
   return clip(`${head}\n\n${body}${result?.truncated ? '\n\n（内容已截断）' : ''}`, TOOL_OUTPUT_LIMIT)
 }
 
-/** 把一条消息从侧问投递给主对话。running 时用 steer 在下一步接入，不打断当前轮；idle 时 followup 开新一轮。 */
-function deliverToMain(ctx, sessionId, text, wake) {
+/**
+ * 把一条消息从侧问投递给主对话。
+ * mode:
+ *   'inject'    — 只放进上下文，不唤醒（主对话空闲时也不会动）
+ *   'auto'      — running 时 steer（下一步看到，不打断）；空闲时 followup 开新一轮
+ *   'interrupt' — 先 cancel 当前轮（保留收件箱）再 followup，保证立刻被主对话看到
+ */
+function deliverToMain(ctx, sessionId, text, mode) {
   const agent = ctx.get('agents')?.get(sessionId)
   if (!agent) throw new Error('主对话不在主机上（可能已关闭或尚未启动）')
   const message = {
@@ -736,9 +742,19 @@ function deliverToMain(ctx, sessionId, text, wake) {
     content: [{ type: 'text', text }],
     source: { kind: 'user' }
   }
-  if (!wake) {
+  if (mode === 'inject') {
     agent.inject(message)
     return '已加入主对话上下文（不会主动唤醒它）。'
+  }
+  if (mode === 'interrupt') {
+    try {
+      // 保留已排队的消息；只中止当前这一轮。
+      agent.cancel({ kind: 'user' }, { keepInbox: true })
+    } catch {
+      /* 空闲时 cancel 可能无效，不影响后面的 followup */
+    }
+    agent.followup(message)
+    return '已打断主对话当前轮并开始新一轮（消息已送达）。'
   }
   if (agent.status === 'running') {
     agent.steer(message)
@@ -803,7 +819,7 @@ async function runActionTool(ctx, session, name, args) {
           `停止原因：${reason}`,
           '请根据这个原因调整后续计划；不要重新启动这个任务，除非用户明确要求。'
         ].join('\n'),
-        true
+        'interrupt'
       )
       notified = true
     } catch {
@@ -816,7 +832,12 @@ async function runActionTool(ctx, session, name, args) {
     const text = String(args?.message ?? '').trim()
     if (!text) throw new Error('send_to_main 需要 message')
     const wake = args?.wake !== false
-    const delivery = deliverToMain(ctx, sessionId, `（来自侧边提问）\n${text}`, wake)
+    const delivery = deliverToMain(
+      ctx,
+      sessionId,
+      `（来自侧边提问）\n${text}`,
+      wake ? 'auto' : 'inject'
+    )
     return delivery
   }
 
@@ -1065,7 +1086,7 @@ async function handleJobStop(ctx, req, res) {
         if (notify === 'message') {
           // 用户选择“发消息并让主 Agent 回复”：先停掉当前思考，再把消息排进去。
           try {
-            agent.cancel({ kind: 'user' })
+            agent.cancel({ kind: 'user' }, { keepInbox: true })
           } catch {
             /* 已经空闲时 cancel 可能无操作 */
           }

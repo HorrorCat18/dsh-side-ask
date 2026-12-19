@@ -375,7 +375,7 @@ window.__ModuleLoader__.load({
         pendingQuote: null,
         /** 从主对话点「侧边提问」带引用进来时置真：让侧问输入框聚焦一次。 */
         focusQuote: false,
-        prefs: { provider: null, model: null, reasoningEffort: null, depth: 'normal' },
+        prefs: { provider: null, model: null, reasoningEffort: null, depth: 'normal', modelExplicit: false },
         catalog: null,
         catalogLoading: false,
         modelInfo: new Map(),
@@ -441,11 +441,15 @@ window.__ModuleLoader__.load({
       try {
         const prefs = JSON.parse(window.localStorage.getItem(STORAGE_PREFS + sessionId) ?? 'null')
         if (prefs && typeof prefs === 'object') {
+          const modelExplicit = prefs.modelExplicit === true
           state.prefs = {
-            provider: typeof prefs.provider === 'string' ? prefs.provider : null,
-            model: typeof prefs.model === 'string' ? prefs.model : null,
+            // 旧版本没有 modelExplicit 标记：把旧模型选择迁回“跟随主对话”，
+            // 避免早期的一次手选把后续所有侧问都固定到别的 provider。
+            provider: modelExplicit && typeof prefs.provider === 'string' ? prefs.provider : null,
+            model: modelExplicit && typeof prefs.model === 'string' ? prefs.model : null,
             reasoningEffort: typeof prefs.reasoningEffort === 'string' ? prefs.reasoningEffort : null,
-            depth: prefs.depth === 'quick' || prefs.depth === 'careful' ? prefs.depth : 'normal'
+            depth: prefs.depth === 'quick' || prefs.depth === 'careful' ? prefs.depth : 'normal',
+            modelExplicit
           }
         }
       } catch {
@@ -676,7 +680,8 @@ window.__ModuleLoader__.load({
             provider: state.prefs.provider,
             model: state.prefs.model,
             reasoningEffort: state.prefs.reasoningEffort,
-            depth: state.prefs.depth
+            depth: state.prefs.depth,
+            modelExplicit: state.prefs.modelExplicit === true
           })
         )
       } catch {
@@ -731,7 +736,7 @@ window.__ModuleLoader__.load({
 
     function selectModel(sessionId, provider, model) {
       const state = sessionState(sessionId)
-      state.prefs = { provider, model, reasoningEffort: null }
+      state.prefs = { ...state.prefs, provider, model, reasoningEffort: null, modelExplicit: true }
       persistPrefs(sessionId)
       void ensureModelInfo(sessionId, provider, model)
       notify(sessionId)
@@ -754,7 +759,7 @@ window.__ModuleLoader__.load({
 
     function followMainModel(sessionId) {
       const state = sessionState(sessionId)
-      state.prefs = { provider: null, model: null, reasoningEffort: null }
+      state.prefs = { ...state.prefs, provider: null, model: null, reasoningEffort: null, modelExplicit: false }
       persistPrefs(sessionId)
       notify(sessionId)
       void ensureRoute(sessionId, true)

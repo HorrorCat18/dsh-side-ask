@@ -787,6 +787,11 @@ window.__ModuleLoader__.load({
       return currentEffort(state)
     }
 
+    /** 把 provider/model 一起显示出来，避免只看到模型 id 分不清是官方还是中转。 */
+    function routeLabel(route) {
+      return route ? `${route.provider} · ${route.model}` : null
+    }
+
     function modelDisplayName(state, t) {
       const route = currentModelRoute(state)
       if (!route) return t('composer.modelFallback')
@@ -2038,7 +2043,7 @@ window.__ModuleLoader__.load({
           },
           check(!state.prefs.provider),
           h('span', { className: 'dsa-menu-label' }, t('menu.follow')),
-          state.route?.model ? h('span', { className: 'dsa-menu-hint' }, state.route.model) : null
+          state.route ? h('span', { className: 'dsa-menu-hint' }, routeLabel(state.route)) : null
         )
       )
 
@@ -2211,7 +2216,7 @@ window.__ModuleLoader__.load({
                   ref: modelBtnRef,
                   type: 'button',
                   className: 'dsa-model-btn',
-                  title: t('menu.model'),
+                  title: route ? `${t('menu.model')}：${routeLabel(route)}` : t('menu.model'),
                   'aria-haspopup': 'menu',
                   'aria-expanded': menuOpen,
                   onClick: openMenu

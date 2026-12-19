@@ -362,9 +362,26 @@ function buildSideHistory(history, route) {
 /** 主对话最近一次请求的 provider/model，读不到就用默认模型。 */
 function resolveRoute(ctx, session) {
   try {
+    // 主对话当前选中的模型与思考等级（pending 或上一次实际使用）。
+    const selection = ctx.get('agents')?.get(session.id)?.model?.current?.()
+    if (selection?.provider && selection?.model) {
+      return {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort })
+      }
+    }
+  } catch {
+    /* 读不到 agent 的实时选择时退回 set：继续看请求头 */
+  }
+  try {
     const config = session.requestHeader?.()?.config
     if (config?.provider && config?.model) {
-      return { provider: config.provider, model: config.model }
+      return {
+        provider: config.provider,
+        model: config.model,
+        ...(config.reasoningEffort === undefined ? {} : { reasoningEffort: config.reasoningEffort })
+      }
     }
   } catch {
     /* 没有请求头就继续走默认模型 */
@@ -372,7 +389,11 @@ function resolveRoute(ctx, session) {
   try {
     const selection = ctx.get('agentDefaultModel')?.currentSelection?.()
     if (selection?.provider && selection?.model) {
-      return { provider: selection.provider, model: selection.model }
+      return {
+        provider: selection.provider,
+        model: selection.model,
+        ...(selection.reasoningEffort === undefined ? {} : { reasoningEffort: selection.reasoningEffort })
+      }
     }
   } catch {
     /* 默认模型也读不到就返回 undefined */
@@ -1347,7 +1368,12 @@ function handleSessionInfo(ctx, req, res) {
     return
   }
   const route = resolveRoute(ctx, session)
-  sendJson(res, 200, { ok: true, provider: route?.provider ?? null, model: route?.model ?? null })
+  sendJson(res, 200, {
+    ok: true,
+    provider: route?.provider ?? null,
+    model: route?.model ?? null,
+    reasoningEffort: route?.reasoningEffort ?? null
+  })
 }
 
 /** 等待用户决定「是否追加 token」的请求：answerId → 结算函数。 */
@@ -1460,15 +1486,24 @@ async function handleAsk(ctx, req, res) {
       route = null
     }
   }
-  if (!route) route = resolveRoute(ctx, session)
+  let followsMain = false
+  if (!route) {
+    route = resolveRoute(ctx, session)
+    followsMain = true
+  }
   if (!route) {
     sendJson(res, 409, { ok: false, error: '无法确定使用的模型' })
     return
   }
-  const reasoningEffort = typeof body?.reasoningEffort === 'string'
-    && body.reasoningEffort !== '' && body.reasoningEffort !== 'default'
-    ? body.reasoningEffort
+  const rawEffort = body?.reasoningEffort
+  const effortExplicitDefault = rawEffort === 'default'
+  let reasoningEffort = typeof rawEffort === 'string' && rawEffort !== '' && rawEffort !== 'default'
+    ? rawEffort
     : undefined
+  if (followsMain && !effortExplicitDefault && reasoningEffort === undefined) {
+    // 跟随主对话时，思考等级默认也跟随主对话当前的选择。
+    reasoningEffort = route.reasoningEffort ?? undefined
+  }
   const depth = body?.depth === 'quick' || body?.depth === 'careful' ? body.depth : 'normal'
   const roundMaxTokens = clampInt(body?.roundMaxTokens, 256, 65536, ANSWER_MAX_TOKENS)
   const systemPrompt = `${SYSTEM_PROMPT}${DEPTH_PROMPTS[depth] ? `\n\n${DEPTH_PROMPTS[depth]}` : ''}`

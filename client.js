@@ -638,9 +638,9 @@ window.__ModuleLoader__.load({
       return thread
     }
 
-    async function ensureRoute(sessionId) {
+    async function ensureRoute(sessionId, force = false) {
       const state = sessionState(sessionId)
-      if (state.route || state.routeLoading) return
+      if ((!force && state.route) || state.routeLoading) return
       state.routeLoading = true
       try {
         const response = await fetch(
@@ -650,7 +650,13 @@ window.__ModuleLoader__.load({
         if (response.ok) {
           const data = await response.json()
           if (data?.ok && data.provider && data.model) {
-            state.route = { provider: String(data.provider), model: String(data.model) }
+            state.route = {
+              provider: String(data.provider),
+              model: String(data.model),
+              reasoningEffort: typeof data.reasoningEffort === 'string' && data.reasoningEffort
+                ? data.reasoningEffort
+                : null
+            }
             notify(sessionId)
           }
         }
@@ -751,6 +757,7 @@ window.__ModuleLoader__.load({
       state.prefs = { provider: null, model: null, reasoningEffort: null }
       persistPrefs(sessionId)
       notify(sessionId)
+      void ensureRoute(sessionId, true)
     }
 
     /** 当前实际使用的模型信息（override 优先，否则主对话）。 */
@@ -759,6 +766,20 @@ window.__ModuleLoader__.load({
         return { provider: state.prefs.provider, model: state.prefs.model }
       }
       return state.route ? { provider: state.route.provider, model: state.route.model } : null
+    }
+
+    /** 侧问实际使用的思考等级：跟随主对话且没有单独选择时，取主对话当前等级。 */
+    function currentEffort(state) {
+      if (state.prefs.reasoningEffort === 'default') return null
+      if (state.prefs.reasoningEffort) return state.prefs.reasoningEffort
+      if (!state.prefs.provider && !state.prefs.model) return state.route?.reasoningEffort ?? null
+      return null
+    }
+
+    /** 发给宿主的思考等级：'default' 表示明确要模型默认，不跟随主对话。 */
+    function requestEffort(state) {
+      if (state.prefs.reasoningEffort === 'default') return 'default'
+      return currentEffort(state)
     }
 
     function modelDisplayName(state, t) {
@@ -830,7 +851,7 @@ window.__ModuleLoader__.load({
             history,
             provider: state.prefs.provider,
             model: state.prefs.model,
-            reasoningEffort: state.prefs.reasoningEffort,
+            reasoningEffort: requestEffort(state),
             depth: state.prefs.depth,
             roundMaxTokens: requestLimits.roundMaxTokens
           }),
@@ -878,8 +899,14 @@ window.__ModuleLoader__.load({
                   inherited: event.inherited,
                   ...(event.answerId ? { answerId: String(event.answerId) } : {})
                 }
-                if (!state.prefs.provider && event.provider && event.model) {
-                  state.route = { provider: String(event.provider), model: String(event.model) }
+                if (!state.prefs.provider && !state.prefs.model && !state.prefs.reasoningEffort && event.provider && event.model) {
+                  state.route = {
+                    provider: String(event.provider),
+                    model: String(event.model),
+                    reasoningEffort: typeof event.reasoningEffort === 'string' && event.reasoningEffort
+                      ? event.reasoningEffort
+                      : null
+                  }
                 }
                 notify(sessionId)
               } else if (event.type === 'delta' && typeof event.text === 'string') {
@@ -1925,7 +1952,7 @@ window.__ModuleLoader__.load({
       const efforts = info && info.reasoning && Array.isArray(info.reasoning.efforts)
         ? info.reasoning.efforts
         : []
-      const effort = state.prefs.reasoningEffort
+      const effort = currentEffort(state)
 
       React.useEffect(() => {
         const node = inputRef.current
@@ -1978,6 +2005,7 @@ window.__ModuleLoader__.load({
         setMenuOpen(next)
         if (next) {
           void ensureCatalog(sessionId)
+          void ensureRoute(sessionId, true)
           if (route) void ensureModelInfo(sessionId, route.provider, route.model)
         }
       }
@@ -2054,7 +2082,7 @@ window.__ModuleLoader__.load({
               key: 'effort-default',
               className: 'dsa-menu-item',
               onClick: () => {
-                selectEffort(sessionId, null)
+                selectEffort(sessionId, 'default')
                 setMenuOpen(false)
               }
             },

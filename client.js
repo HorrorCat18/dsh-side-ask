@@ -3286,7 +3286,14 @@ window.__ModuleLoader__.load({
       const [jobCount, setJobCount] = React.useState(null)
       const [userCollapsed, setUserCollapsed] = React.useState(false)
       const [manualExpanded, setManualExpanded] = React.useState(false)
-      const collapsed = !manualExpanded && (jobCount === null || jobCount === 0 || userCollapsed)
+      // 一旦展开过后台任务栏，即使任务随后结束/清空也不再自动收起，避免面板闪出闪回。
+      const [hadJobs, setHadJobs] = React.useState(false)
+      const collapsed = userCollapsed
+        || (!manualExpanded && !hadJobs && (jobCount === null || jobCount === 0))
+      const onJobCountChange = React.useCallback((count) => {
+        setJobCount(count)
+        if (count > 0) setHadJobs(true)
+      }, [])
       const expandJobs = () => {
         setManualExpanded(true)
         setUserCollapsed(false)
@@ -3384,7 +3391,7 @@ window.__ModuleLoader__.load({
             t,
             useTabInfo,
             openSideAsk,
-            onCountChange: setJobCount,
+            onCountChange: onJobCountChange,
             onCollapse: collapseJobs
           })
         ),

@@ -37,12 +37,11 @@ Side Ask opens a side conversation in the right sidebar. Every question reads th
 
 ## 安装
 
-```bash
-# 发布到 npm 后
-dsh plugin --profile web add dsh-side-ask
+当前只通过 [GitHub Releases](https://github.com/HorrorCat18/dsh-side-ask/releases/latest) 分发，暂未发布到 npm。下载 Release 源码解压后执行：
 
-# 本地开发
-dsh plugin --profile web add /home/hithcat/XX/plugins/dsh/dsh-side-ask
+```bash
+cd dsh-side-ask-1.1
+dsh plugin --profile web add "$PWD"
 ```
 
 要求 DSH `>= 0.2.2-alpha.2`，web profile。

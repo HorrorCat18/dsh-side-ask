@@ -1506,6 +1506,9 @@ async function handleAsk(ctx, req, res) {
   }
   const depth = body?.depth === 'quick' || body?.depth === 'careful' ? body.depth : 'normal'
   const roundMaxTokens = clampInt(body?.roundMaxTokens, 256, 65536, ANSWER_MAX_TOKENS)
+  // 不把额度一次用光：先预留一段，在触达预设上限前就停下来询问是否继续，避免思考阶段耗尽额度、拿不到正文。
+  const softReserveTokens = Math.max(256, Math.min(4096, Math.floor(roundMaxTokens * 0.15)))
+  const softMaxTokens = Math.max(256, roundMaxTokens - softReserveTokens)
   const systemPrompt = `${SYSTEM_PROMPT}${DEPTH_PROMPTS[depth] ? `\n\n${DEPTH_PROMPTS[depth]}` : ''}`
 
   let context
@@ -1554,6 +1557,7 @@ async function handleAsk(ctx, req, res) {
   let finished = false
   let emittedText = false
   let answerText = ''
+  let answerReasoning = ''
   let finalTruncated = false
   let usageSeen = false
   let lastFinish = null
@@ -1573,17 +1577,27 @@ async function handleAsk(ctx, req, res) {
   /** 无工具的文字回答：每轮受 roundMaxTokens 限制；达到上限先问用户是否追加，允许后这一轮继续时不再带 maxTokens。 */
   const streamTextWithAsk = async (system, base) => {
     let text = ''
+    let reasoning = ''
     let limited = true
     let extendRounds = 0
     for (;;) {
       let finish = null
-      const streamMessages = text
+      const assistantContent = []
+      if (reasoning) assistantContent.push({ type: 'reasoning', text: reasoning })
+      if (text) assistantContent.push({ type: 'text', text })
+      else if (reasoning) {
+        assistantContent.push({
+          type: 'text',
+          text: '（上一轮的思考因输出上限中断，请接着上面的思路直接给出最终回答，不要再重复已经写过的思考。）'
+        })
+      }
+      const streamMessages = assistantContent.length
         ? [
             ...base,
             {
               role: 'assistant',
               id: randomUUID(),
-              content: [{ type: 'text', text }],
+              content: assistantContent,
               source: { kind: 'model', provider: route.provider, model: route.model }
             }
           ]
@@ -1593,7 +1607,7 @@ async function handleAsk(ctx, req, res) {
         model: route.model,
         system,
         messages: streamMessages,
-        ...(limited ? { maxTokens: roundMaxTokens } : {}),
+        ...(limited ? { maxTokens: softMaxTokens } : {}),
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,
@@ -1604,6 +1618,7 @@ async function handleAsk(ctx, req, res) {
           text += chunk.text
           sseWrite(res, { type: 'delta', text: chunk.text })
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          reasoning += chunk.text
           sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
@@ -1627,11 +1642,12 @@ async function handleAsk(ctx, req, res) {
       const allow = await askTokenExtension(res, answerId, {
         partial: Boolean(text),
         limit: roundMaxTokens,
+        reserve: softReserveTokens,
         usedTokens: usageTotals.outputTokens,
         reasoningTokens: usageTotals.reasoningTokens
       })
       if (!allow) {
-        if (text) {
+        if (text || reasoning) {
           truncated = true
         } else {
           sseWrite(res, { type: 'error', message: '本轮输出额度已用完，未追加 token，没有拿到文字。' })
@@ -1650,6 +1666,7 @@ async function handleAsk(ctx, req, res) {
       const textParts = []
       const calls = new Map()
       let finish = null
+      let roundReasoning = ''
       let shield = ''
       let shieldState = allowTools ? 'open' : 'buffer'
       const roundSystem = allowTools ? systemPrompt : `${systemPrompt}${NO_TOOLS_NOTE}`
@@ -1660,7 +1677,7 @@ async function handleAsk(ctx, req, res) {
         system: roundSystem,
         messages,
         ...(allowTools ? { tools: READ_ONLY_TOOLS } : {}),
-        maxTokens: roundMaxTokens,
+        maxTokens: softMaxTokens,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
         signal: controller.signal,
         sessionId,
@@ -1695,6 +1712,7 @@ async function handleAsk(ctx, req, res) {
           if (chunk.name) call.name = chunk.name
           call.arguments += chunk.argumentsDelta ?? ''
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          roundReasoning += chunk.text
           sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
@@ -1710,17 +1728,19 @@ async function handleAsk(ctx, req, res) {
             finished = true
           } else if (finish?.kind === 'max-tokens') {
             if (allowTools) {
-              if (calls.size === 0 && textParts.join('').trim()) {
-                // 这一轮没调工具、只在写文字：它就是最终回答被截断，问用户要不要追加。
+              if (calls.size === 0) {
+                // 这一轮没调工具：无论是文字还是尚未落字的思考，都按最终回答被截断处理，问用户要不要追加。
                 answerText = textParts.join('')
+                answerReasoning = roundReasoning
                 finalTruncated = true
               } else {
-                // 工具调用或空输出命中上限：停止工具循环，交给下面的“纯回答”兜底（兜底自带追加询问）。
+                // 工具调用半途命中上限：停止工具循环，交给下面的“纯回答”兜底（兜底自带追加询问）。
                 tokenHit = true
               }
             } else {
               // 最终回答命中本轮上限：先别结束，问用户要不要追加（见下方 while）。
               finalTruncated = true
+              answerReasoning = roundReasoning
             }
           }
         }
@@ -1735,6 +1755,7 @@ async function handleAsk(ctx, req, res) {
         shieldState = 'pass'
       }
       if (finished || tokenHit) break
+      if (finalTruncated && allowTools) break
       if (!allowTools) {
         const clean = stripLeakedToolMarkup(textParts.join(''))
         if (clean) {
@@ -1805,13 +1826,14 @@ async function handleAsk(ctx, req, res) {
         break
       }
       const allow = await askTokenExtension(res, answerId, {
-        partial: emittedText,
+        partial: Boolean(answerText.trim() || answerReasoning.trim()),
         limit: roundMaxTokens,
+        reserve: softReserveTokens,
         usedTokens: usageTotals.outputTokens,
         reasoningTokens: usageTotals.reasoningTokens
       })
       if (!allow) {
-        if (emittedText) {
+        if (emittedText || answerText.trim() || answerReasoning.trim()) {
           truncated = true
         } else {
           sseWrite(res, { type: 'error', message: '本轮输出额度已用完，未追加 token，没有拿到文字。' })
@@ -1820,13 +1842,22 @@ async function handleAsk(ctx, req, res) {
         break
       }
       extendRounds += 1
-      const continuation = emittedText
+      const continuationContent = []
+      if (answerReasoning) continuationContent.push({ type: 'reasoning', text: answerReasoning })
+      if (answerText) continuationContent.push({ type: 'text', text: answerText })
+      else if (answerReasoning) {
+        continuationContent.push({
+          type: 'text',
+          text: '（上一轮的思考因输出上限中断，请接着上面的思路直接给出最终回答，不要再重复已经写过的思考。）'
+        })
+      }
+      const continuation = continuationContent.length
         ? [
             ...messages,
             {
               role: 'assistant',
               id: randomUUID(),
-              content: [{ type: 'text', text: answerText }],
+              content: continuationContent,
               source: { kind: 'model', provider: route.provider, model: route.model }
             }
           ]
@@ -1846,6 +1877,7 @@ async function handleAsk(ctx, req, res) {
           answerText += chunk.text
           sseWrite(res, { type: 'delta', text: chunk.text })
         } else if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') {
+          answerReasoning += chunk.text
           sseWrite(res, { type: 'reasoning', text: chunk.text })
         } else if (chunk.type === 'usage') {
           addUsage(usageTotals, chunk.usage)
@@ -1863,7 +1895,7 @@ async function handleAsk(ctx, req, res) {
     }
 
     // 工具轮次用完了（或模型一直只调工具）却还没文字：用一份“纯消息”再要一次回答。
-    if (!finished && !emittedText) {
+    if (!finished && !emittedText && !truncated) {
       const findings = toolFindings
         .map((entry) => `【${entry.label}】\n${entry.output}`)
         .join('\n\n')
@@ -1876,7 +1908,7 @@ async function handleAsk(ctx, req, res) {
       )
 
       // 有些模型在长工具链后仍只“想”不写；用最小提示再救一次，不带主对话全文。
-      if (!finished && !emittedText) {
+      if (!finished && !emittedText && !truncated) {
         const rescueFindings = toolFindings
           .slice(-4)
           .map((entry) => `【${entry.label}】\n${String(entry.output).slice(0, 2000)}`)

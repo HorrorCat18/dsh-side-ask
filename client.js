@@ -129,8 +129,8 @@ window.__ModuleLoader__.load({
       'settings.titleMax': '名称长度上限',
       'settings.default': '默认 {value}',
       'settings.hint': '单位 tokens；每一轮回答单独计算，不跨轮累计。',
-      'limit.title': '本轮输出额度已用完',
-      'limit.body': '这一轮已用 {used} / 上限 {limit} tokens。要追加吗？追加后这一轮不再受这个上限约束，只影响这一轮。',
+      'limit.title': '本轮输出接近上限',
+      'limit.body': '本轮已用 {used} tokens，预设上限 {limit}；已提前预留 {reserve} tokens 作为余量，因此现在询问是否继续。要继续回答吗？继续后这一轮不再受这个上限约束。',
       'limit.partial': '已写出的部分会保留，追加后接着往下写。',
       'limit.add': '追加 token',
       'limit.decline': '放弃',
@@ -252,8 +252,8 @@ window.__ModuleLoader__.load({
       'settings.titleMax': 'Title length max',
       'settings.default': 'Default {value}',
       'settings.hint': 'Tokens; counted per answer round, never accumulated across rounds.',
-      'limit.title': 'This round hit its output limit',
-      'limit.body': 'This round used {used} of {limit} tokens. Add more? The rest of this round will ignore that limit; the next round starts fresh.',
+      'limit.title': 'This round is approaching its output limit',
+      'limit.body': 'This round used {used} of {limit} tokens; {reserve} tokens are reserved as headroom, so you are being asked now. Continue? The rest of this round will ignore that limit.',
       'limit.partial': 'What is already written stays; the answer continues from there.',
       'limit.add': 'Add tokens',
       'limit.decline': 'Stop here',
@@ -937,6 +937,7 @@ window.__ModuleLoader__.load({
                   answerId: String(event.answerId || ''),
                   partial: Boolean(event.partial),
                   limit: Number(event.limit) || 0,
+                  reserve: Number(event.reserve) || 0,
                   usedTokens: Number(event.usedTokens) || 0
                 }
                 notify(sessionId)
@@ -956,7 +957,10 @@ window.__ModuleLoader__.load({
         }
 
         if (streamError) throw new Error(streamError)
-        if (!answer.text.trim()) throw new Error('模型没有给出文字回答，请重试或换一个模型')
+        // 模型把额度花在思考上、且用户没有再追加时，保留已显示的思考过程并提示达到上限，不要删掉整条回答。
+        if (!answer.text.trim() && !(thread.truncated && answer.reasoning.trim())) {
+          throw new Error('模型没有给出文字回答，请重试或换一个模型')
+        }
       } catch (error) {
         const message = String(error?.message ?? error)
         const noContent = /completed response with no content|no content/i.test(message)
@@ -2519,7 +2523,8 @@ window.__ModuleLoader__.load({
                   { className: 'dsa-limit-body' },
                   t('limit.body', {
                     used: formatTokenCount(thread.pendingLimit.usedTokens),
-                    limit: formatTokenCount(thread.pendingLimit.limit)
+                    limit: formatTokenCount(thread.pendingLimit.limit),
+                    reserve: formatTokenCount(thread.pendingLimit.reserve)
                   })
                 ),
                 thread.pendingLimit.partial
